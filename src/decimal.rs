@@ -2587,12 +2587,19 @@ impl ToPrimitive for Decimal {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        let (rep, additional) = crate::str::to_str_internal(self, false, f.precision());
+        // A precision below the scale must round (like float formatting) instead of
+        // truncating: e.g. `{:.2}` of 2.999 renders as 3.00. Precision at or above the
+        // scale is handled by to_str_internal, which pads with zeros.
+        let value = match f.precision() {
+            Some(precision) if precision < self.scale() as usize => self.round_dp(precision as u32),
+            _ => *self,
+        };
+        let (rep, additional) = crate::str::to_str_internal(&value, false, f.precision());
         match additional {
             Some(zeros) => {
-                crate::str::pad_integral_with_trailing_zeros(f, self.is_sign_positive(), rep.as_str(), zeros)
+                crate::str::pad_integral_with_trailing_zeros(f, value.is_sign_positive(), rep.as_str(), zeros)
             }
-            None => f.pad_integral(self.is_sign_positive(), "", rep.as_str()),
+            None => f.pad_integral(value.is_sign_positive(), "", rep.as_str()),
         }
     }
 }
