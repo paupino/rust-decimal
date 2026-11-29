@@ -515,7 +515,9 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
         return Some(());
     }
     if rescale_target > *scale {
-        return None;
+        // The estimate can be one digit too high, so remove every fractional digit instead and
+        // let the checks below report an overflow if the value still doesn't fit.
+        rescale_target = *scale;
     }
 
     let mut sticky = 0u32;

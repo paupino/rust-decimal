@@ -282,6 +282,46 @@ fn test_exp_with_tolerance() {
 }
 
 #[test]
+fn test_exp_and_powd_near_max() {
+    // Results just below Decimal::MAX (~7.92e28) fit, so they must not be reported as overflows.
+    // The largest representable result is reached at ln(Decimal::MAX) ~= 66.54212933375.
+    let test_cases = &[
+        ("66.5324", Some("78461063013045623424791786947")),
+        ("66.54", Some("79059638798788584952064873996")),
+        ("66.5421293", Some("79228159839937587548030401874")),
+        ("66.54213", None),
+        // e^-x is computed as 1 / e^x, so the same range was reported as an underflow.
+        ("-66.54", Some("0")),
+        ("-66.54213", None),
+    ];
+    for &(x, expected) in test_cases {
+        let x = Decimal::from_str(x).unwrap();
+        let expected = expected.map(|e| Decimal::from_str(e).unwrap());
+        assert_eq!(expected, x.checked_exp(), "checked_exp({x})");
+    }
+
+    // Exponents from 1024 on use the same 192-bit narrowing.
+    let x = Decimal::from_str("1.0006414388071384850467568955").unwrap();
+    assert_eq!(
+        Some(Decimal::from_str("78664956223989911954558145816").unwrap()),
+        x.checked_powi(103761)
+    );
+
+    // 10^28.8985 ~= 7.9159e28 and 2^95.99 ~= 7.8681e28 are computed as exp(y * ln(x)).
+    let test_cases = &[
+        ("10", "28.8985", Some("79158945462426126793796438440")),
+        ("2", "95.99", Some("78680893620181795541536064513")),
+        ("2", "96", None),
+    ];
+    for &(x, y, expected) in test_cases {
+        let x = Decimal::from_str(x).unwrap();
+        let y = Decimal::from_str(y).unwrap();
+        let expected = expected.map(|e| Decimal::from_str(e).unwrap());
+        assert_eq!(expected, x.checked_powd(y), "checked_powd({x}, {y})");
+    }
+}
+
+#[test]
 #[should_panic(expected = "Exp overflowed")]
 fn test_exp_expected_panic_from_overflow() {
     let d = Decimal::from_str("1024").unwrap();
