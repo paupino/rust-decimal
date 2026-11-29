@@ -500,7 +500,9 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
     }
 
     let mut rescale_target = if *upper > TARGET {
-        let bits = (*upper - TARGET) as i32 * 32 - (data[*upper].leading_zeros() as i32);
+        // One bit less than the bits above the target words, as in `Buf24::rescale`, so that the
+        // estimate is never more digits than have to be removed
+        let bits = (*upper - TARGET) as i32 * 32 - (data[*upper].leading_zeros() as i32) - 1;
         (((bits.max(0)) * 77) >> 8) + 1
     } else {
         0i32
@@ -515,13 +517,13 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
         return Some(());
     }
     if rescale_target > *scale {
-        // The estimate can be one digit too high, so remove every fractional digit instead and
-        // let the checks below report an overflow if the value still doesn't fit.
-        rescale_target = *scale;
+        return None;
     }
 
     let mut sticky = 0u32;
     let mut remainder = 0u32;
+    // half of the divisor of the last division
+    let mut half = 0u32;
 
     while rescale_target > 0 || *upper > TARGET {
         sticky |= remainder;
@@ -541,6 +543,7 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
 
         *scale -= power_idx as i32;
         rescale_target -= power_idx as i32;
+        half = POWERS_10[power_idx] >> 1;
 
         if *upper > TARGET && rescale_target <= 0 {
             if *scale <= 0 {
@@ -550,8 +553,9 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
         }
     }
 
-    let sticky_combined = sticky | remainder;
-    if sticky_combined > 0 && remainder > 0 && ((data[0] & 1) != 0 || remainder > 1) {
+    // Round half to even: up if the remainder of the last division is more than half its divisor,
+    // or exactly half and either the result is odd or an earlier division left a remainder
+    if remainder > half || (remainder == half && ((data[0] & 1) | sticky) != 0) {
         let mut carry = true;
         for word in data.iter_mut() {
             if carry {
