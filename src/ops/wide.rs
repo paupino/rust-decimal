@@ -493,12 +493,15 @@ fn div_words_by<const N: usize, const DIVISOR: u32>(data: &mut [u32; N], upper: 
     remainder
 }
 
-/// Divides the words up to `upper` by `10^exponent`, and returns the remainder.
+/// Divides the words up to `upper` by `10^exponent`, and returns the remainder. `exponent` is at
+/// most 9.
 ///
 /// The rescaling of products divides by powers of 10 many times, so each of them is a constant
 /// divisor of its own (see `div_words_by`).
 fn div_words_by_power_of_10<const N: usize>(data: &mut [u32; N], upper: usize, exponent: usize) -> u32 {
     match exponent {
+        // dividing by 1 leaves the words as they are, with no remainder
+        0 => 0,
         1 => div_words_by::<N, 10>(data, upper),
         2 => div_words_by::<N, 100>(data, upper),
         3 => div_words_by::<N, 1_000>(data, upper),
@@ -508,17 +511,7 @@ fn div_words_by_power_of_10<const N: usize>(data: &mut [u32; N], upper: usize, e
         7 => div_words_by::<N, 10_000_000>(data, upper),
         8 => div_words_by::<N, 100_000_000>(data, upper),
         9 => div_words_by::<N, 1_000_000_000>(data, upper),
-        // not used by the callers, which divide by 10^1 to 10^9, but correct all the same
-        _ => {
-            let power = u64::from(POWERS_10[exponent]);
-            let mut remainder = 0u32;
-            for i in (0..=upper).rev() {
-                let num = u64::from(data[i]) | (u64::from(remainder) << 32);
-                data[i] = (num / power) as u32;
-                remainder = (num % power) as u32;
-            }
-            remainder
-        }
+        _ => unreachable!("exponents above 9 do not fit a u32 divisor"),
     }
 }
 
