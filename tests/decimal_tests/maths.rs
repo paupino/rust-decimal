@@ -83,12 +83,28 @@ fn test_powi() {
         ("3", -3, "0.037037037037037037037037037"),
         ("6", 3, "216"),
         ("0.5", 2, "0.25"),
+        ("0.5", -2, "4"),
+        ("0.2", -40, "9094947017729282379150390625"),
+        ("-0.2", -3, "-125"),
+        ("0.000000000000025", -2, "1600000000000000000000000000"),
+        ("0.0000000005", -3, "8000000000000000000000000000"),
+        ("1000000000000000", -2, "0"),
     ];
     for &(x, y, expected) in test_cases {
         let x = Decimal::from_str(x).unwrap();
         let pow = x.powi(y);
         assert_eq!(pow.to_string(), expected, "{} ^ {}", x, y);
     }
+}
+
+#[test]
+fn test_checked_powi_negative_exponent() {
+    // 0.88 ^ 512 underflows, but 0.88 ^ -512 (~2.66e28) still fits
+    let pow = Decimal::from_str("0.88").unwrap().checked_powi(-512).unwrap();
+    assert_eq!(pow.round_sf(3).unwrap().to_string(), "26600000000000000000000000000");
+    // 0.2 ^ -50 (~8.9e34) does not fit
+    assert_eq!(Decimal::from_str("0.2").unwrap().checked_powi(-50), None);
+    assert_eq!(Decimal::ZERO.checked_powi(-1), None);
 }
 
 #[test]
@@ -126,8 +142,6 @@ fn test_powd() {
             "0.9999999999999999999999999998",
         ),
         ("1234.5678", "0.9012", "611.04510432242565327379383059"),
-        ("-2", "0.5", "-1.4142135623730950488016887244"),
-        ("-2.5", "0.123", "-1.1193003023312942509616251298"),
         (
             "0.0000000000000000000000000001",
             "0.1234567890123456789012345678",
@@ -140,6 +154,28 @@ fn test_powd() {
         let y = Decimal::from_str(y).unwrap();
         let pow = x.powd(y);
         assert_eq!(pow.to_string(), expected, "{} ^ {}", x, y);
+    }
+}
+
+#[test]
+fn test_checked_powd_domains_and_integer_exponents() {
+    let cases = [
+        ("-4", "0.5", None),
+        ("-32", "0.4", None),
+        ("0", "-1", None),
+        ("0", "-0.5", None),
+        ("-1", "4294967296", Some("1")),
+        ("-1", "4294967297", Some("-1")),
+        ("-1", "-4294967296", Some("1")),
+        ("-1", "-4294967297", Some("-1")),
+        ("-1", "18446744073709551615", Some("-1")),
+        ("-1", "-9223372036854775808", Some("1")),
+    ];
+    for (base, exponent, expected) in cases {
+        let base = Decimal::from_str(base).unwrap();
+        let exponent = Decimal::from_str(exponent).unwrap();
+        let expected = expected.map(|value| Decimal::from_str(value).unwrap());
+        assert_eq!(base.checked_powd(exponent), expected, "{base} ^ {exponent}");
     }
 }
 
@@ -607,4 +643,26 @@ fn test_checked_tan() {
             assert!(tan.is_none(), "Unexpected result for tan({})", input);
         }
     }
+}
+
+#[test]
+fn test_sqrt_negative_zero() {
+    let neg_zero = -Decimal::ZERO;
+    assert!(neg_zero.is_zero());
+    assert!(neg_zero.is_sign_negative());
+    assert_eq!(Some(Decimal::ZERO), neg_zero.sqrt());
+}
+
+#[test]
+#[should_panic(expected = "Unable to calculate ln for zero")]
+#[cfg(not(feature = "maths-nopanic"))]
+fn test_invalid_ln_negative_zero_panic() {
+    let _ = (-Decimal::ZERO).ln();
+}
+
+#[test]
+#[should_panic(expected = "Unable to calculate log10 for zero")]
+#[cfg(not(feature = "maths-nopanic"))]
+fn test_invalid_log10_negative_zero_panic() {
+    let _ = (-Decimal::ZERO).log10();
 }
