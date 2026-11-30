@@ -646,6 +646,17 @@ fn from_str_radix_base16_leading_zeros_do_not_corrupt_magnitude() {
 }
 
 #[test]
+fn from_str_radix_allows_separators_after_leading_zeros_and_rejects_without_digits() {
+    assert_eq!(Decimal::from_str_radix("0_1", 16), Ok(Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("-0_1", 16), Ok(-Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("0_0_f", 16), Ok(Decimal::from(15u32)));
+    assert_eq!(Decimal::from_str_radix("0_1", 2), Ok(Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("00_00", 16), Ok(Decimal::ZERO));
+    assert_eq!(Decimal::from_str_radix("_1", 16), Err(Error::InvalidLeadingChar));
+    assert_eq!(Decimal::from_str_radix("-_1", 16), Err(Error::InvalidLeadingChar));
+}
+
+#[test]
 fn it_parses_long_runs_of_zeros_and_separators_on_a_small_stack() {
     // Issue #840: the parser recursed once per leading zero or separator, which overflowed the
     // stack (and aborted the process) for long runs, e.g. in debug builds or on spawned threads.
