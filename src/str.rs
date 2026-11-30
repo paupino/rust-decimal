@@ -787,8 +787,8 @@ pub(crate) fn parse_str_radix_n(str: &str, radix: u32) -> Result<Decimal, Error>
                 len -= 1;
             }
             b'_' => {
-                // Must start with a number...
-                if coeff.is_empty() {
+                // Must start with a digit...
+                if !saw_digit {
                     return Err(crate::Error::InvalidLeadingChar);
                 }
                 offset += 1;
@@ -1217,6 +1217,17 @@ mod test {
         let result = Decimal::from_str_radix("zzzzzzzzzzzzzzzzzzz.zzzzzzzzzzzzzzzzzzz", 36);
 
         assert_eq!(result, Err(Error::ExceedsMaximumPossibleValue));
+    }
+
+    #[test]
+    fn from_str_radix_allows_separator_after_leading_zero_and_rejects_without_digits() {
+        assert_eq!(Decimal::from_str_radix("0_1", 16), Ok(Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("-0_1", 16), Ok(-Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("0_0_f", 16), Ok(Decimal::from(15u32)));
+        assert_eq!(Decimal::from_str_radix("0_1", 2), Ok(Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("00_00", 16), Ok(Decimal::ZERO));
+        assert_eq!(Decimal::from_str_radix("_1", 16), Err(Error::InvalidLeadingChar));
+        assert_eq!(Decimal::from_str_radix("-_1", 16), Err(Error::InvalidLeadingChar));
     }
 
     #[test]
