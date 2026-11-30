@@ -117,7 +117,10 @@ impl From<UnpackedDecimal> for Decimal {
 #[cfg_attr(feature = "diesel", derive(FromSqlRow, AsExpression), diesel(sql_type = Numeric))]
 #[cfg_attr(feature = "c-repr", repr(C))]
 #[cfg_attr(feature = "align16", repr(align(16)))]
-#[cfg_attr(feature = "bytemuck", derive(bytemuck_derive::Pod, bytemuck_derive::Zeroable))]
+// Not `Pod`: that would let safe code cast any 16 bytes into a `Decimal`, including a scale above 28
+// or set bits in the unused flag positions, which the rest of the crate assumes can't happen. A
+// `Decimal` can still be viewed as bytes; use `Decimal::deserialize` to build one from bytes.
+#[cfg_attr(feature = "bytemuck", derive(bytemuck_derive::NoUninit, bytemuck_derive::Zeroable))]
 // [`borsh::BorshDeserialize`] is implemented manually so that the result can be checked to be a
 // valid instance of [`Self`].
 #[cfg_attr(feature = "borsh", derive(borsh::BorshSerialize, borsh::BorshSchema))]
@@ -1170,6 +1173,7 @@ impl Decimal {
 
     /// Returns a new `Decimal` with the fractional portion delimited by `scale`.
     /// This is a true truncation whereby no rounding is performed.
+    /// Requests above [`Self::MAX_SCALE`] are treated as [`Self::MAX_SCALE`].
     ///
     /// # Example
     ///
@@ -1186,6 +1190,7 @@ impl Decimal {
     /// ```
     #[must_use]
     pub fn trunc_with_scale(&self, scale: u32) -> Decimal {
+        let scale = scale.min(Self::MAX_SCALE);
         let mut working = [self.lo, self.mid, self.hi];
         let mut working_scale = self.scale();
         ops::array::truncate_internal(&mut working, &mut working_scale, scale);
@@ -1828,6 +1833,11 @@ impl Decimal {
     #[inline(always)]
     pub(crate) const fn mantissa_array3(&self) -> [u32; 3] {
         [self.lo, self.mid, self.hi]
+    }
+
+    #[inline(always)]
+    pub(crate) const fn mantissa_u128(&self) -> u128 {
+        (self.lo as u128) | ((self.mid as u128) << 32) | ((self.hi as u128) << 64)
     }
 
     #[inline(always)]
@@ -2547,20 +2557,11 @@ impl ToPrimitive for Decimal {
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
         let (rep, additional) = crate::str::to_str_internal(self, false, f.precision());
-        if let Some(additional) = additional {
-            // Use a stack buffer to avoid heap allocation.
-            // Decimal has a max scale of 28 and max 96-bit integer (29 digits), so the
-            // representation is at most ~32 chars + 28 zeros = 60 bytes. 64 is sufficient.
-            let mut value = arrayvec::ArrayString::<64>::new();
-            let _ = value.try_push_str(rep.as_str());
-            for _ in 0..additional {
-                if value.try_push('0').is_err() {
-                    break;
-                }
+        match additional {
+            Some(zeros) => {
+                crate::str::pad_integral_with_trailing_zeros(f, self.is_sign_positive(), rep.as_str(), zeros)
             }
-            f.pad_integral(self.is_sign_positive(), "", value.as_str())
-        } else {
-            f.pad_integral(self.is_sign_positive(), "", rep.as_str())
+            None => f.pad_integral(self.is_sign_positive(), "", rep.as_str()),
         }
     }
 }
