@@ -382,6 +382,7 @@ impl<'de> serde::de::Visitor<'de> for DecimalVisitor {
         let formatted = buf.format_finite(value);
         Decimal::from_str(formatted)
             .or_else(|_| Decimal::from_scientific_exact(formatted))
+            .or_else(|_| Decimal::from_str(&value.to_string()))
             .map_err(|_| E::invalid_value(Unexpected::Float(value), &self))
     }
 
