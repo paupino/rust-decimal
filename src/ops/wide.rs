@@ -379,6 +379,16 @@ impl DecWide {
     pub const fn one() -> DecWide {
         DecWide::from_decimal(&Decimal::ONE)
     }
+
+    /// Rounds the value half to even to at most `max_scale` decimal places.
+    fn reduce_scale_to(&mut self, max_scale: u32) {
+        let mut upper = upper_word_6(&self.data);
+        while self.scale > max_scale {
+            let step = (self.scale - max_scale).min(MAX_I32_SCALE as u32);
+            div_buf_by_power(&mut self.data, &mut upper, step as usize);
+            self.scale -= step;
+        }
+    }
 }
 
 #[inline]
@@ -784,8 +794,29 @@ pub(crate) fn exp_wide(value: &Decimal) -> Option<Decimal> {
     Some(result)
 }
 
-// ln(10) = 2.302585092994045684017991454 (scale 27)
-const LN10: Decimal = Decimal::from_parts_raw(267849502, 33690064, 124823388, 1769472);
+// Scale of the wide sum in ln_wide: 55 decimal places keep |ln(x)| <= 67 for every Decimal within 192 bits.
+const LN_SUM_SCALE: u32 = 55;
+
+// ln(10) = 2.3025850929940456840179914546843642076011014886287729760 (scale 55)
+const LN10_WIDE: DecWide = DecWide {
+    data: [2321278048, 3264439495, 2839364617, 344571219, 2306652710, 15754926],
+    scale: LN_SUM_SCALE,
+    negative: false,
+};
+
+// ln(Decimal::E) = 1.0000000000000000000000000000174144938715158367538151213 (scale 55)
+const LN_DECIMAL_E_WIDE: DecWide = DecWide {
+    data: [61505325, 3251320787, 1921756551, 3003120218, 2825384195, 6842277],
+    scale: LN_SUM_SCALE,
+    negative: false,
+};
+
+// ln(Decimal::E_INVERSE) = -0.9999999999999999999999999998952397762933739670298624491 (scale 55)
+const LN_DECIMAL_E_INVERSE_WIDE: DecWide = DecWide {
+    data: [3600744939, 2776674583, 1855525504, 3003120218, 2825384195, 6842277],
+    scale: LN_SUM_SCALE,
+    negative: true,
+};
 
 /// Compute ln(x) using 192-bit intermediate precision.
 ///
@@ -814,71 +845,75 @@ pub(crate) fn ln_wide(value: &Decimal) -> Option<Decimal> {
         k += 1;
     }
 
-    // Special case: x == 1 means value was an exact power of 10
-    if x == Decimal::ONE {
-        let mut out = Decimal::new(k as i64, 0).checked_mul(LN10)?;
-        out.normalize_assign();
-        return Some(out);
-    }
-
-    // e-based reduction to get x into (e^-1, 1] (at most ~3 steps from [1, 10))
-    let mut count: i32 = 0;
-    while x >= Decimal::ONE {
-        x *= Decimal::E_INVERSE;
-        count += 1;
-    }
-    while x <= Decimal::E_INVERSE {
-        x *= Decimal::E;
-        count -= 1;
-    }
-
-    // x is in (e^-1, 1], compute z = (x-1)/(x+1) in wide precision
-    let x_wide = DecWide::from_decimal(&x);
-    let one_wide = DecWide::one();
-    let x_minus_1 = x_wide.checked_sub_impl(&one_wide, false)?;
-    if x_minus_1.is_zero() {
-        return Some(Decimal::new(count as i64, 0));
-    }
-    let x_plus_1 = x_wide.checked_add(&one_wide)?;
-
-    // z = (x-1)/(x+1): compute via wide division (multiply by reciprocal approximation)
-    // Since we don't have wide division, convert to Decimal for this one division
-    let x_m1_dec = x_minus_1.to_decimal()?;
-    let x_p1_dec = x_plus_1.to_decimal()?;
-    let z_dec = x_m1_dec.checked_div(x_p1_dec)?;
-
-    let z = DecWide::from_decimal(&z_dec);
-    let z2 = z.checked_mul(&z)?;
-
-    // atanh(z) = z + z³/3 + z⁵/5 + z⁷/7 + ...
-    let mut result = z.clone();
-    let mut term = z;
-
-    for n in 1..100u32 {
-        let denom = 2 * n + 1;
-        term = term.checked_mul(&z2)?;
-        let contribution = term.checked_div_u32(denom)?;
-        result = result.checked_add(&contribution)?;
-
-        if contribution.magnitude_le_28() {
-            break;
+    // e-based reduction to get x into (e^-1, 1] (at most ~3 steps from [1, 10)). The 28-digit
+    // Decimal::E_INVERSE and Decimal::E are not exactly 1/e and e, so the steps are counted
+    // separately and their exact logarithms are used in the sum below.
+    let mut e_inverse_steps: i64 = 0;
+    let mut e_steps: i64 = 0;
+    if x != Decimal::ONE {
+        while x >= Decimal::ONE {
+            x *= Decimal::E_INVERSE;
+            e_inverse_steps += 1;
+        }
+        while x <= Decimal::E_INVERSE {
+            x *= Decimal::E;
+            e_steps += 1;
         }
     }
 
-    // ln(x) = 2 * atanh(z)
-    let two = DecWide::from_decimal(&Decimal::TWO);
-    let ln_x = two.checked_mul(&result)?;
+    // ln(x) for x in (e^-1, 1]
+    let mut ln_x = DecWide::from_decimal(&Decimal::ZERO);
+    let x_wide = DecWide::from_decimal(&x);
+    let one_wide = DecWide::one();
+    let x_minus_1 = x_wide.checked_sub_impl(&one_wide, false)?;
+    if !x_minus_1.is_zero() {
+        let x_plus_1 = x_wide.checked_add(&one_wide)?;
 
-    // ln(value) = k*ln(10) + count + ln(x)
-    let ln_fractional = ln_x.to_decimal()?;
-    let k_ln10 = if k != 0 {
-        Decimal::new(k as i64, 0).checked_mul(LN10)?
-    } else {
-        Decimal::ZERO
-    };
-    let mut out = k_ln10
-        .checked_add(Decimal::new(count as i64, 0))?
-        .checked_add(ln_fractional)?;
+        // z = (x-1)/(x+1): compute via wide division (multiply by reciprocal approximation)
+        // Since we don't have wide division, convert to Decimal for this one division
+        let x_m1_dec = x_minus_1.to_decimal()?;
+        let x_p1_dec = x_plus_1.to_decimal()?;
+        let z_dec = x_m1_dec.checked_div(x_p1_dec)?;
+
+        let z = DecWide::from_decimal(&z_dec);
+        let z2 = z.checked_mul(&z)?;
+
+        // atanh(z) = z + z³/3 + z⁵/5 + z⁷/7 + ...
+        let mut result = z.clone();
+        let mut term = z;
+
+        for n in 1..100u32 {
+            let denom = 2 * n + 1;
+            term = term.checked_mul(&z2)?;
+            let contribution = term.checked_div_u32(denom)?;
+            result = result.checked_add(&contribution)?;
+
+            if contribution.magnitude_le_28() {
+                break;
+            }
+        }
+
+        // ln(x) = 2 * atanh(z)
+        let two = DecWide::from_decimal(&Decimal::TWO);
+        ln_x = two.checked_mul(&result)?;
+        ln_x.reduce_scale_to(LN_SUM_SCALE);
+    }
+
+    // ln(value) = k*ln(10) - e_inverse_steps*ln(E_INVERSE) - e_steps*ln(E) + ln(x), summed in wide
+    // precision with at most LN_SUM_SCALE decimal places, so aligning the scales can't overflow, and
+    // rounded to a Decimal once.
+    let mut sum = ln_x;
+    for (multiplier, wide_ln) in [
+        (k as i64, &LN10_WIDE),
+        (-e_inverse_steps, &LN_DECIMAL_E_INVERSE_WIDE),
+        (-e_steps, &LN_DECIMAL_E_WIDE),
+    ] {
+        if multiplier != 0 {
+            let multiple = DecWide::from_decimal(&Decimal::new(multiplier, 0)).checked_mul(wide_ln)?;
+            sum = sum.checked_add(&multiple)?;
+        }
+    }
+    let mut out = sum.to_decimal()?;
     out.normalize_assign();
     Some(out)
 }
