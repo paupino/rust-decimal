@@ -11,6 +11,33 @@ fn it_formats() {
     assert_eq!(format!("{a:010.2}"), "0000233.32");
     assert_eq!(format!("{a:0<10.2}"), "233.320000");
 }
+
+#[test]
+fn it_formats_with_precision_rounds_instead_of_truncates() {
+    // A precision below the scale must round like float formatting, not truncate.
+    let tests = [
+        ("2.999", "3.00"), // 9s carry into the integer part
+        ("1.119", "1.12"),
+        ("0.996", "1.00"),
+        ("9.9999", "10.00"),
+        ("-1.119", "-1.12"),
+        ("-0.001", "0.00"), // rounding to zero drops the negative sign
+        ("233.329", "233.33"),
+        ("0.125", "0.12"), // exact tie rounds to even, like f64
+        ("0.135", "0.14"), // exact tie rounds to even, like f64
+    ];
+    for (value, expected) in &tests {
+        let a = Decimal::from_str(value).unwrap();
+        assert_eq!(&format!("{a:.2}"), *expected, "format!(\"{{:.2}}\", {a})");
+    }
+    // Zero precision.
+    assert_eq!(format!("{:.0}", Decimal::from_str("3.5").unwrap()), "4");
+    assert_eq!(format!("{:.0}", Decimal::from_str("2.5").unwrap()), "2");
+    // Precision at or above the scale still pads with zeros.
+    let a = Decimal::from_str("233.32").unwrap();
+    assert_eq!(format!("{a:.4}"), "233.3200");
+}
+
 #[test]
 fn it_formats_neg() {
     let a = Decimal::from_str("-233.323223").unwrap();
@@ -46,7 +73,7 @@ fn it_formats_small_neg() {
     let a = Decimal::from_str("-0.2223").unwrap();
     assert_eq!(format!("{a}"), "-0.2223");
     assert_eq!(format!("{a:.9}"), "-0.222300000");
-    assert_eq!(format!("{a:.0}"), "-0");
+    assert_eq!(format!("{a:.0}"), "0"); // rounded to zero, so the sign is dropped
     assert_eq!(format!("{a:.2}"), "-0.22");
     assert_eq!(format!("{a:010.2}"), "-000000.22");
     assert_eq!(format!("{a:0<10.2}"), "-0.2200000");
