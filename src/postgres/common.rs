@@ -125,8 +125,7 @@ impl Decimal {
             // below the midpoint and preserve the existing tie behavior.
             if candidate_scale > 0
                 && candidate_scale <= u32::from(scale)
-                && (coefficient < max_mantissa + 2
-                    || (coefficient == max_mantissa + 2 && guard < 5))
+                && (coefficient < max_mantissa + 2 || (coefficient == max_mantissa + 2 && guard < 5))
             {
                 rounded = Some((max_mantissa, candidate_scale));
                 break;

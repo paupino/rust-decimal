@@ -232,13 +232,12 @@ fn decode_coefficient_boundary(digits: &[u16], weight: u16, scale: u16, negative
     use postgres::types::{FromSql, Type};
     use rust_decimal::Decimal;
 
-    let header = [
-        digits.len() as u16,
-        weight,
-        if negative { 0x4000 } else { 0 },
-        scale,
-    ];
-    let raw: Vec<u8> = header.iter().chain(digits).flat_map(|word| word.to_be_bytes()).collect();
+    let header = [digits.len() as u16, weight, if negative { 0x4000 } else { 0 }, scale];
+    let raw: Vec<u8> = header
+        .iter()
+        .chain(digits)
+        .flat_map(|word| word.to_be_bytes())
+        .collect();
     Decimal::from_sql(&Type::NUMERIC, &raw).unwrap()
 }
 
@@ -253,12 +252,7 @@ fn postgres_coefficient_boundary_910() {
             (7500, 7922816251426433759354395034, 0),
             (7510, 7922816251426433759354395034, 0),
         ] {
-            let actual = decode_coefficient_boundary(
-                &[7922, 8162, 5142, 6433, 7593, 5439, 5033, fraction],
-                6,
-                3,
-                neg,
-            );
+            let actual = decode_coefficient_boundary(&[7922, 8162, 5142, 6433, 7593, 5439, 5033, fraction], 6, 3, neg);
             assert_eq!(
                 (actual.mantissa(), actual.scale()),
                 (if neg { -mantissa } else { mantissa }, scale),
