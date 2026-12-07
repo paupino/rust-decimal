@@ -119,6 +119,18 @@ impl Decimal {
                 rounded = Some((candidate, candidate_scale));
                 break;
             }
+
+            // The maximum coefficient ends in 5, so the next coarser value
+            // above it is five units away at this scale. Keep the boundary
+            // below the midpoint and preserve the existing tie behavior.
+            if candidate_scale > 0
+                && candidate_scale <= u32::from(scale)
+                && (coefficient < max_mantissa + 2
+                    || (coefficient == max_mantissa + 2 && guard < 5))
+            {
+                rounded = Some((max_mantissa, candidate_scale));
+                break;
+            }
         }
 
         let (coefficient, candidate_scale) = rounded?;

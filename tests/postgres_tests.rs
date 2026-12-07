@@ -227,3 +227,43 @@ fn postgres_from_sql_numeric_rounding_controls() {
         assert_eq!(actual, Decimal::from_str(expected).unwrap());
     }
 }
+
+fn decode_coefficient_boundary(digits: &[u16], weight: u16, scale: u16, negative: bool) -> rust_decimal::Decimal {
+    use postgres::types::{FromSql, Type};
+    use rust_decimal::Decimal;
+
+    let header = [
+        digits.len() as u16,
+        weight,
+        if negative { 0x4000 } else { 0 },
+        scale,
+    ];
+    let raw: Vec<u8> = header.iter().chain(digits).flat_map(|word| word.to_be_bytes()).collect();
+    Decimal::from_sql(&Type::NUMERIC, &raw).unwrap()
+}
+
+#[test]
+fn postgres_coefficient_boundary_910() {
+    for neg in [false, true] {
+        for (fraction, mantissa, scale) in [
+            (5490, 79228162514264337593543950335_i128, 1),
+            (5500, 79228162514264337593543950335, 1),
+            (5510, 79228162514264337593543950335, 1),
+            (7490, 79228162514264337593543950335, 1),
+            (7500, 7922816251426433759354395034, 0),
+            (7510, 7922816251426433759354395034, 0),
+        ] {
+            let actual = decode_coefficient_boundary(
+                &[7922, 8162, 5142, 6433, 7593, 5439, 5033, fraction],
+                6,
+                3,
+                neg,
+            );
+            assert_eq!(
+                (actual.mantissa(), actual.scale()),
+                (if neg { -mantissa } else { mantissa }, scale),
+                "fraction={fraction}, negative={neg}"
+            );
+        }
+    }
+}
