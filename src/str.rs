@@ -255,14 +255,14 @@ pub(crate) fn fmt_scientific_notation(
             rep = chars.iter().collect::<String>();
         }
     } else if len > 1 {
-        // If the number is just trailing zeros then we treat it like 0 precision
-        if chars.iter().take(len - 1).all(|c| *c == '0') {
-            rep = chars.iter().skip(len - 1).collect::<String>();
-        } else {
-            // Otherwise, we need to insert a decimal place and make it a scientific number
-            chars.insert(len - 1, '.');
-            rep = chars.iter().rev().collect::<String>();
+        // Without a precision, trailing zeros are dropped, as `{:e}` does for integers and floats
+        let trailing_zeros = chars.iter().take_while(|c| **c == '0').count();
+        chars.drain(..trailing_zeros);
+        if chars.len() > 1 {
+            // Insert a decimal place to make it a scientific number
+            chars.insert(chars.len() - 1, '.');
         }
+        rep = chars.iter().rev().collect::<String>();
         exponent += (len - 1) as isize;
     } else {
         rep = chars.iter().collect::<String>();
