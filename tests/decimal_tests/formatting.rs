@@ -134,9 +134,9 @@ fn it_formats_96_bit_mantissas_with_precision() {
     // 1844674407.3709551616
     let a = Decimal::from_parts(0, 0, 1, false, 10);
     assert_eq!(format!("{a:.0}"), "1844674407");
-    assert_eq!(format!("{a:.3}"), "1844674407.370");
+    assert_eq!(format!("{a:.3}"), "1844674407.371");
     assert_eq!(format!("{a:.12}"), "1844674407.370955161600");
-    assert_eq!(format!("{a:>25.3}"), "           1844674407.370");
+    assert_eq!(format!("{a:>25.3}"), "           1844674407.371");
 }
 
 #[test]
