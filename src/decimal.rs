@@ -957,7 +957,9 @@ impl Decimal {
         self.set_sign_positive(!negative);
     }
 
-    /// An optimized method for changing the scale of a decimal number.
+    /// Sets the scale without changing the mantissa. This moves the decimal point
+    /// without rounding. The new scale determines how many fractional digits are displayed.
+    /// Use [`normalize`](Self::normalize) to remove trailing zeros.
     ///
     /// # Arguments
     ///
@@ -969,9 +971,15 @@ impl Decimal {
     /// # use rust_decimal::Decimal;
     /// #
     /// # fn main() -> Result<(), rust_decimal::Error> {
-    /// let mut one = Decimal::ONE;
-    /// one.set_scale(5)?;
-    /// assert_eq!(one.to_string(), "0.00001");
+    /// let mut scaled = Decimal::from(3850);
+    /// scaled.set_scale(3)?;
+    /// assert_eq!(scaled.mantissa(), 3850);
+    /// assert_eq!(scaled.to_string(), "3.850");
+    ///
+    /// let quotient = Decimal::from(3850) / Decimal::from(1000);
+    /// assert_eq!(scaled, quotient);
+    /// assert_eq!(quotient.to_string(), "3.85");
+    /// assert_eq!(scaled.normalize().to_string(), "3.85");
     /// #    Ok(())
     /// # }
     /// ```
