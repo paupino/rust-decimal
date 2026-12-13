@@ -384,6 +384,48 @@ fn it_can_parse_numbers_and_round_correctly_with_underscore_separators_before_de
 }
 
 #[test]
+fn it_rounds_on_the_first_digit_after_a_separator_past_the_last_fractional_digit() {
+    // A separator carries no value, so the first digit after it decides the rounding, the same as
+    // without the separator.
+    let tests = &[
+        // 64 bit mantissa
+        (
+            "0.0000_0000_0000_0000_0000_0000_0001_5",
+            "0.0000000000000000000000000002",
+        ),
+        ("0.0000000000000000000000000001_6", "0.0000000000000000000000000002"),
+        ("0.0000000000000000000000000001__6", "0.0000000000000000000000000002"),
+        ("-0.0000000000000000000000000001_5", "-0.0000000000000000000000000002"),
+        ("0.0000000000000000000000000000_5", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_4", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_49", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_", "0.0000000000000000000000000001"),
+        // 96 bit mantissa
+        ("0.1234567890123456789012345678_5", "0.1234567890123456789012345679"),
+        ("0.1234567890123456789012345678_4", "0.1234567890123456789012345678"),
+    ];
+    for &(value, expected) in tests {
+        let without_separators = value.replace('_', "");
+        assert_eq!(
+            expected,
+            Decimal::from_str(&without_separators).unwrap().to_string(),
+            "{without_separators}"
+        );
+        assert_eq!(expected, Decimal::from_str(value).unwrap().to_string(), "{value}");
+    }
+
+    // Anything else after the separator is still rejected
+    assert_eq!(
+        Decimal::from_str("0.0000000000000000000000000001_x"),
+        Err(Error::InvalidCharacter)
+    );
+    assert_eq!(
+        Decimal::from_str("0.0000000000000000000000000001_."),
+        Err(Error::DuplicatedDecimalPoint)
+    );
+}
+
+#[test]
 fn it_can_reject_invalid_formats() {
     let tests = &["_1", "1.0.0", "10_00.0_00.0"];
     for &value in tests {
