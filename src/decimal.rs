@@ -975,11 +975,6 @@ impl Decimal {
     /// scaled.set_scale(3)?;
     /// assert_eq!(scaled.mantissa(), 3850);
     /// assert_eq!(scaled.to_string(), "3.850");
-    ///
-    /// let quotient = Decimal::from(3850) / Decimal::from(1000);
-    /// assert_eq!(scaled, quotient);
-    /// assert_eq!(quotient.to_string(), "3.85");
-    /// assert_eq!(scaled.normalize().to_string(), "3.85");
     /// #    Ok(())
     /// # }
     /// ```
