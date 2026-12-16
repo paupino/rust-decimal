@@ -19,7 +19,7 @@ args = ["target", "add", "x86_64-unknown-none"]
 
 [tasks.test-proptest]
 command = "cargo"
-args = ["test", "--workspace", "--no-default-features", "--features=proptest", "--test", "proptest_tests"]
+args = ["test", "--workspace", "--no-default-features", "--features=proptest,maths", "--test", "proptest_tests"]
 
 [tasks.test-rust-fuzz]
 command = "cargo"
