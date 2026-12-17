@@ -214,6 +214,23 @@ pub(crate) fn fmt_scientific_notation(
         exponent = 0;
     }
 
+    // If the precision leaves out some of the digits then round to the nearest value (ties to
+    // even), the same as `{:.N}` and the primitive float types, rather than truncating.
+    if let Some(precision) = f.precision() {
+        if chars.len() > precision + 1 {
+            let dropped = (chars.len() - precision - 1) as u32;
+            let [lo, mid, hi] = value.mantissa_array3();
+            let rounded = Decimal::from_parts(lo, mid, hi, false, dropped).round_dp(0);
+            exponent += dropped as isize;
+            chars.clear();
+            let mut working = rounded.mantissa_array3();
+            while !is_all_zero(&working) {
+                let remainder = div_by_u32(&mut working, 10u32);
+                chars.push(char::from(b'0' + remainder as u8));
+            }
+        }
+    }
+
     // First of all, apply scientific notation rules. That is:
     //  1. If non-zero digit comes first, move decimal point left so that e is a positive integer
     //  2. If decimal point comes first, move decimal point right until after the first non-zero digit

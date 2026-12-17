@@ -250,8 +250,8 @@ fn it_formats_scientific_precision() {
                 "1e-5",
                 "1.2e-5",
                 "1.23e-5",
-                "1.234e-5",
-                "1.2345e-5",
+                "1.235e-5",
+                "1.2346e-5",
                 "1.23456e-5",
                 "1.234560e-5",
                 "1.2345600e-5",
@@ -265,8 +265,8 @@ fn it_formats_scientific_precision() {
                 "1e5",
                 "1.2e5",
                 "1.23e5",
-                "1.234e5",
-                "1.2345e5",
+                "1.235e5",
+                "1.2346e5",
                 "1.23456e5",
                 "1.234560e5",
                 "1.2345600e5",
@@ -295,8 +295,8 @@ fn it_formats_scientific_precision() {
                 "-1e-5",
                 "-1.2e-5",
                 "-1.23e-5",
-                "-1.234e-5",
-                "-1.2345e-5",
+                "-1.235e-5",
+                "-1.2346e-5",
                 "-1.23456e-5",
                 "-1.234560e-5",
                 "-1.2345600e-5",
@@ -322,5 +322,36 @@ fn it_formats_scientific_precision() {
         for (i, precision) in expected_precision.iter().enumerate() {
             assert_eq!(&format!("{:.prec$e}", Decimal::new(num, scale), prec = i), precision);
         }
+    }
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn it_rounds_scientific_precision() {
+    let tests = [
+        ("1.999", "{:.2e}", "2.00e0"),
+        ("9.999", "{:.2e}", "1.00e1"),
+        ("-9.999", "{:.1e}", "-1.0e1"),
+        ("0.0009999", "{:.2e}", "1.00e-3"),
+        ("99999", "{:.0e}", "1e5"),
+        ("1.235", "{:.2e}", "1.24e0"),
+        ("1.225", "{:.2e}", "1.22e0"),
+        ("1.5", "{:.0e}", "2e0"),
+        ("2.5", "{:.0e}", "2e0"),
+        ("79228162514264337593543950335", "{:.2e}", "7.92e28"),
+        ("79228162514264337593543950335", "{:.0E}", "8E28"),
+        ("1.999", "{:+09.1e}", "+0002.0e0"),
+    ];
+    for &(value, fmt, expected) in &tests {
+        let d = Decimal::from_str(value).unwrap();
+        let actual = match fmt {
+            "{:.0e}" => format!("{d:.0e}"),
+            "{:.1e}" => format!("{d:.1e}"),
+            "{:.2e}" => format!("{d:.2e}"),
+            "{:.0E}" => format!("{d:.0E}"),
+            "{:+09.1e}" => format!("{d:+09.1e}"),
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, expected, "format!(\"{fmt}\", {value})");
     }
 }
