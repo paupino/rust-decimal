@@ -23,6 +23,7 @@ mod fuzz;
 mod maths;
 #[cfg(all(feature = "db-diesel-mysql", not(target_arch = "wasm32")))]
 mod mysql;
+mod num_traits;
 #[cfg(all(
     any(
         feature = "db-tokio-postgres",

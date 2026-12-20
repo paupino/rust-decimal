@@ -96,7 +96,7 @@ serde-str = ["serde-with-str"]
 serde-with-arbitrary-precision = ["serde", "serde_json/arbitrary_precision", "serde_json/std", "zmij"]
 serde-with-float = ["serde"]
 serde-with-str = ["serde"]
-std = ["alloc", "arrayvec/std", "borsh?/std", "bytes?/std", "rand-0_9?/std", "rand-0_10?/std", "serde?/std", "serde_json?/std", "wasm-bindgen?/std"]
+std = ["alloc", "arrayvec/std", "borsh?/std", "bytes?/std", "num-traits/std", "rand-0_9?/std", "rand-0_10?/std", "serde?/std", "serde_json?/std", "wasm-bindgen?/std"]
 tokio-pg = ["db-tokio-postgres"] # Backwards compatability
 wasm = ["dep:wasm-bindgen"]
 

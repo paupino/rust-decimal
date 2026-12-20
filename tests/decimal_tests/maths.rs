@@ -724,3 +724,201 @@ fn test_invalid_ln_negative_zero_panic() {
 fn test_invalid_log10_negative_zero_panic() {
     let _ = (-Decimal::ZERO).log10();
 }
+
+#[cfg(feature = "std")]
+mod real_tests {
+    use core::str::FromStr;
+    use num_traits::real::Real;
+    use rust_decimal::Decimal;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).expect("valid decimal literal")
+    }
+
+    fn assert_close(actual: Decimal, expected: Decimal, tol: Decimal) {
+        let diff = (actual - expected).abs();
+        assert!(
+            diff <= tol,
+            "expected {expected}, got {actual} (diff = {diff}, tol = {tol})"
+        );
+    }
+
+    #[test]
+    fn real_bounds_rounding_and_sign() {
+        assert_eq!(<Decimal as Real>::min_value(), Decimal::MIN);
+        assert_eq!(<Decimal as Real>::max_value(), Decimal::MAX);
+        assert!(<Decimal as Real>::min_positive_value() > Decimal::ZERO);
+        assert!(Decimal::ONE + <Decimal as Real>::epsilon() > Decimal::ONE);
+
+        assert_eq!(Real::floor(dec("3.9")), dec("3"));
+        assert_eq!(Real::floor(dec("-3.1")), dec("-4"));
+        assert_eq!(Real::ceil(dec("3.1")), dec("4"));
+        assert_eq!(Real::ceil(dec("-3.9")), dec("-3"));
+        assert_eq!(Real::round(dec("2.5")), dec("3"));
+        assert_eq!(Real::round(dec("-2.5")), dec("-3"));
+        assert_eq!(Real::trunc(dec("-3.7")), dec("-3"));
+        assert_eq!(Real::fract(dec("-3.7")), dec("-0.7"));
+        assert_eq!(Real::abs(dec("-3.5")), dec("3.5"));
+
+        assert_eq!(Real::signum(dec("3.5")), Decimal::ONE);
+        assert_eq!(Real::signum(dec("-3.5")), Decimal::NEGATIVE_ONE);
+        assert_eq!(Real::signum(Decimal::ZERO), Decimal::ONE);
+        assert_eq!(Real::signum(-Decimal::ZERO), Decimal::NEGATIVE_ONE);
+
+        assert!(Real::is_sign_positive(dec("1")));
+        assert!(Real::is_sign_positive(Decimal::ZERO));
+        assert!(!Real::is_sign_positive(dec("-1")));
+        assert!(Real::is_sign_negative(dec("-1")));
+        assert!(Real::is_sign_negative(-Decimal::ZERO));
+        assert!(!Real::is_sign_negative(dec("1")));
+
+        assert_eq!(Real::mul_add(dec("10"), dec("4"), dec("60")), dec("100"));
+        assert_eq!(Real::recip(dec("4")), dec("0.25"));
+        assert_eq!(Real::max(dec("1"), dec("2")), dec("2"));
+        assert_eq!(Real::min(dec("1"), dec("2")), dec("1"));
+        assert_eq!(Real::abs_sub(dec("3"), dec("1")), dec("2"));
+        assert_eq!(Real::abs_sub(dec("-3"), dec("1")), Decimal::ZERO);
+        assert_eq!(Real::abs_sub(dec("1"), dec("1")), Decimal::ZERO);
+    }
+
+    #[test]
+    fn real_powers_roots_and_logs() {
+        let tol = dec("1e-24");
+
+        assert_eq!(Real::powi(dec("2"), 10), dec("1024"));
+        assert_eq!(Real::powi(dec("2"), -2), dec("0.25"));
+        assert_close(Real::powf(dec("9"), dec("0.5")), dec("3"), tol);
+        assert_close(Real::sqrt(dec("2")), dec("1.4142135623730950488016887242"), tol);
+
+        assert_close(Real::cbrt(dec("8")), dec("2"), tol);
+        assert_close(Real::cbrt(dec("-8")), dec("-2"), tol);
+        assert_close(Real::cbrt(dec("27")), dec("3"), tol);
+        assert_eq!(Real::cbrt(Decimal::ZERO), Decimal::ZERO);
+
+        assert_close(Real::hypot(dec("3"), dec("4")), dec("5"), tol);
+        assert_eq!(Real::hypot(Decimal::ZERO, Decimal::ZERO), Decimal::ZERO);
+        assert_close(Real::hypot(dec("3e20"), dec("4e20")), dec("5e20"), dec("1e-4"));
+        assert_close(Real::hypot(dec("3e-20"), dec("4e-20")), dec("5e-20"), dec("1e-27"));
+
+        assert_close(Real::exp(Decimal::ONE), Decimal::E, tol);
+        assert_eq!(Real::exp2(dec("3")), dec("8"));
+        assert_close(Real::exp_m1(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+        assert_close(Real::exp_m1(Real::ln(dec("7"))), dec("6"), dec("1e-20"));
+        assert_eq!(Real::exp_m1(dec("-100")), Decimal::NEGATIVE_ONE);
+
+        assert_close(Real::ln(Decimal::E), Decimal::ONE, tol);
+        assert_close(Real::ln_1p(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+        assert_close(Real::ln_1p(Decimal::E - Decimal::ONE), Decimal::ONE, tol);
+        assert!(Real::ln_1p(Decimal::MAX) > dec("66"));
+
+        assert_close(Real::log(dec("8"), dec("2")), dec("3"), tol);
+        assert_eq!(Real::log2(dec("2")), Decimal::ONE);
+        assert_close(Real::log2(dec("8")), dec("3"), tol);
+        assert_eq!(Real::log10(dec("1000")), dec("3"));
+    }
+
+    #[test]
+    fn real_trig_and_inverse_trig() {
+        let tol = dec("1e-24");
+
+        assert_close(Real::to_degrees(Decimal::PI), dec("180"), tol);
+        assert_close(Real::to_radians(dec("180")), Decimal::PI, tol);
+
+        let (s, c) = Real::sin_cos(Decimal::QUARTER_PI);
+        assert_close(s, Real::sin(Decimal::QUARTER_PI), tol);
+        assert_close(c, Real::cos(Decimal::QUARTER_PI), tol);
+        assert_close(s * s + c * c, Decimal::ONE, tol);
+        assert_close(Real::tan(Decimal::QUARTER_PI), Decimal::ONE, dec("1e-7"));
+
+        assert_close(Real::atan(Decimal::ONE), Decimal::QUARTER_PI, tol);
+        assert_close(Real::atan(Decimal::NEGATIVE_ONE), -Decimal::QUARTER_PI, tol);
+        assert_close(Real::atan(dec("100")), dec("1.5607966601082313810249815754"), tol);
+        assert_close(Real::atan(Real::tan(dec("0.7"))), dec("0.7"), dec("1e-7"));
+
+        assert_close(Real::asin(Decimal::ONE), Decimal::HALF_PI, tol);
+        assert_close(Real::asin(Decimal::NEGATIVE_ONE), -Decimal::HALF_PI, tol);
+        assert_close(Real::asin(dec("0.5")), Decimal::PI / dec("6"), tol);
+        assert_close(Real::asin(Real::sin(dec("0.7"))), dec("0.7"), dec("1e-20"));
+
+        assert_eq!(Real::acos(Decimal::ONE), Decimal::ZERO);
+        assert_eq!(Real::acos(Decimal::NEGATIVE_ONE), Decimal::PI);
+        assert_eq!(Real::acos(Decimal::ZERO), Decimal::HALF_PI);
+        assert_close(Real::acos(dec("0.5")), Decimal::PI / dec("3"), tol);
+        assert_close(Real::acos(Real::cos(dec("0.7"))), dec("0.7"), dec("1e-20"));
+
+        assert_close(Real::atan2(dec("-3"), dec("3")), -Decimal::QUARTER_PI, tol);
+        assert_close(Real::atan2(dec("3"), dec("-3")), dec("3") * Decimal::QUARTER_PI, tol);
+        assert_close(Real::atan2(dec("-3"), dec("-3")), dec("-3") * Decimal::QUARTER_PI, tol);
+        assert_eq!(Real::atan2(Decimal::ZERO, Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(Real::atan2(dec("1"), Decimal::ZERO), Decimal::HALF_PI);
+        assert_eq!(Real::atan2(dec("-1"), Decimal::ZERO), -Decimal::HALF_PI);
+        assert_eq!(Real::atan2(dec("1e20"), dec("1e-20")), Decimal::HALF_PI);
+    }
+
+    #[test]
+    fn real_hyperbolic_and_inverse_hyperbolic() {
+        let tol = dec("1e-24");
+        let ln_2 = Real::ln(Decimal::TWO);
+
+        assert_eq!(Real::sinh(Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(Real::cosh(Decimal::ZERO), Decimal::ONE);
+        assert_eq!(Real::tanh(Decimal::ZERO), Decimal::ZERO);
+
+        assert_close(Real::sinh(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+        assert_close(Real::tanh(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+
+        let x = dec("1.5");
+        let sh = Real::sinh(x);
+        let ch = Real::cosh(x);
+        let th = Real::tanh(x);
+        assert_close(ch * ch - sh * sh, Decimal::ONE, dec("1e-22"));
+        assert_close(sh / ch, th, tol);
+
+        assert_eq!(Real::tanh(dec("50")), Decimal::ONE);
+        assert_eq!(Real::tanh(dec("-50")), Decimal::NEGATIVE_ONE);
+
+        assert_close(Real::asinh(sh), x, dec("1e-22"));
+        assert_close(Real::asinh(-sh), -x, dec("1e-22"));
+        assert_close(Real::asinh(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+        assert_close(Real::asinh(dec("1e20")), Real::ln(dec("1e20")) + ln_2, tol);
+
+        assert_eq!(Real::acosh(Decimal::ONE), Decimal::ZERO);
+        assert_close(Real::acosh(ch), x, dec("1e-22"));
+        assert_close(Real::acosh(dec("1e20")), Real::ln(dec("1e20")) + ln_2, tol);
+
+        assert_eq!(Real::atanh(Decimal::ZERO), Decimal::ZERO);
+        assert_close(Real::atanh(th), x, dec("1e-22"));
+        assert_close(Real::atanh(-th), -x, dec("1e-22"));
+        assert_close(Real::atanh(dec("1e-20")), dec("1e-20"), dec("1e-27"));
+    }
+
+    #[test]
+    #[should_panic]
+    fn real_sqrt_negative_panics() {
+        let _ = Real::sqrt(Decimal::NEGATIVE_ONE);
+    }
+
+    #[test]
+    #[should_panic]
+    fn real_asin_out_of_domain_panics() {
+        let _ = Real::asin(dec("1.1"));
+    }
+
+    #[test]
+    #[should_panic]
+    fn real_acosh_below_one_panics() {
+        let _ = Real::acosh(dec("0.5"));
+    }
+
+    #[test]
+    #[should_panic]
+    fn real_atanh_at_one_panics() {
+        let _ = Real::atanh(Decimal::ONE);
+    }
+
+    #[test]
+    #[should_panic]
+    fn real_log_base_one_panics() {
+        let _ = Real::log(dec("2"), Decimal::ONE);
+    }
+}
