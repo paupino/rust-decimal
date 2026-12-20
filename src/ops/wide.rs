@@ -920,47 +920,189 @@ pub(crate) fn ln_wide(value: &Decimal) -> Option<Decimal> {
     Some(out)
 }
 
-/// Compute sin(x) using 192-bit intermediate precision.
-pub(crate) fn sin_wide(value: &Decimal) -> Option<Decimal> {
-    if value.is_zero() {
-        return Some(Decimal::ZERO);
-    }
-    if value.is_sign_negative() {
-        return sin_wide(&(-*value)).map(|x| -x);
-    }
-    if *value >= Decimal::TWO_PI {
-        let adjusted = value.checked_rem(Decimal::TWO_PI)?;
-        return sin_wide(&adjusted);
-    }
-    if *value >= Decimal::PI {
-        return sin_wide(&(*value - Decimal::PI)).map(|x| -x);
-    }
-    if *value > Decimal::QUARTER_PI {
-        return cos_wide(&(Decimal::HALF_PI - *value));
-    }
+// π, π/2, π/4 and 2π to 56 decimal places. 2π doesn't fit in 192 bits at 57.
+const PI_WIDE: DecWide = DecWide {
+    data: [3611813713, 3950861136, 2240403119, 3923754619, 1017014758, 214956492],
+    scale: 56,
+    negative: false,
+};
+const HALF_PI_WIDE: DecWide = DecWide {
+    data: [1805906857, 4122914216, 3267685207, 1961877309, 508507379, 107478246],
+    scale: 56,
+    negative: false,
+};
+const QUARTER_PI_WIDE: DecWide = DecWide {
+    data: [902953428, 4208940756, 3781326251, 3128422302, 254253689, 53739123],
+    scale: 56,
+    negative: false,
+};
+const TWO_PI_WIDE: DecWide = DecWide {
+    data: [2928660131, 3606754977, 185838943, 3552541943, 2034029517, 429912984],
+    scale: 56,
+    negative: false,
+};
 
-    let x_wide = DecWide::from_decimal(value);
-    let x2 = x_wide.checked_mul(&x_wide)?;
+// 2π split in two for reducing large arguments: TWO_PI_HI is 2π cut to 28 significant digits
+// (6.283185307179586476925286766), so its product with any quotient below 2^96 is exact in 192 bits,
+// and TWO_PI_LO is the rest (5.59005768394338798750211641950e-28).
+const TWO_PI_HI: DecWide = DecWide {
+    data: [220494190, 37174913, 340612158, 0, 0, 0],
+    scale: 27,
+    negative: false,
+};
+const TWO_PI_LO: DecWide = DecWide {
+    data: [1369313886, 1088958313, 238992354, 7, 0, 0],
+    scale: 57,
+    negative: false,
+};
 
-    // sin(x) = x - x³/3! + x⁵/5! - ...
+// Arguments below this need no reduction: the series is used on them directly.
+const BELOW_QUARTER_PI: Decimal = Decimal::from_parts(785, 0, 0, false, 3);
+
+fn wide_sub(a: &DecWide, b: &DecWide) -> Option<DecWide> {
+    let mut negated = b.clone();
+    negated.negate();
+    a.checked_add(&negated)
+}
+
+fn wide_lt(a: &DecWide, b: &DecWide) -> Option<bool> {
+    let difference = wide_sub(a, b)?;
+    Some(difference.negative && !difference.is_zero())
+}
+
+/// Reduces |value| to [0, 2π) in 192-bit precision. The 28-digit `Decimal::TWO_PI` would leave the
+/// error of its last digit in the result once for every multiple of 2π taken away.
+fn reduce_to_two_pi(value: &Decimal) -> Option<DecWide> {
+    let abs = value.abs();
+    let mut r = DecWide::from_decimal(&abs);
+    if abs >= Decimal::TWO_PI {
+        // The quotient can be one off; the loops below correct it.
+        let q = DecWide::from_decimal(&(abs / Decimal::TWO_PI).floor());
+        r = wide_sub(&r, &q.checked_mul(&TWO_PI_HI)?)?;
+        // At 57 places a value near 2π no longer fits in 192 bits, so the low part is subtracted at 56.
+        let mut low = q.checked_mul(&TWO_PI_LO)?;
+        low.reduce_scale_to(56);
+        r = wide_sub(&r, &low)?;
+    }
+    // Put r on the 56-place scale of the constants once, rather than in every comparison and quadrant step.
+    let mut two_pi = TWO_PI_WIDE;
+    align_scales(&mut r, &mut two_pi)?;
+    while r.negative && !r.is_zero() {
+        r = r.checked_add(&TWO_PI_WIDE)?;
+    }
+    while !wide_lt(&r, &TWO_PI_WIDE)? {
+        r = wide_sub(&r, &TWO_PI_WIDE)?;
+    }
+    Some(r)
+}
+
+// sin(x) = x - x³/3! + x⁵/5! - ..., for 0 <= x <= π/4.
+fn sin_series(x: &DecWide) -> Option<DecWide> {
+    let x2 = x.checked_mul(x)?;
     // term_{n+1} = -term_n * x² / ((2n+2)(2n+3))
-    let mut result = x_wide.clone();
-    let mut term = x_wide;
-
+    let mut result = x.clone();
+    let mut term = x.clone();
     for n in 0..50u32 {
         let d = (2 * n + 2) * (2 * n + 3);
         term = term.checked_mul(&x2)?.checked_div_u32(d)?;
         term.negate();
         result = result.checked_add(&term)?;
-
         if term.magnitude_le_28() {
             break;
         }
     }
+    Some(result)
+}
 
-    let mut out = result.to_decimal()?;
+// cos(x) = 1 - x²/2! + x⁴/4! - ..., for 0 <= x <= π/4.
+fn cos_series(x: &DecWide) -> Option<DecWide> {
+    let x2 = x.checked_mul(x)?;
+    // term_{n+1} = -term_n * x² / ((2n+1)(2n+2))
+    let mut result = DecWide::one();
+    let mut term = DecWide::one();
+    for n in 0..50u32 {
+        let d = (2 * n + 1) * (2 * n + 2);
+        term = term.checked_mul(&x2)?.checked_div_u32(d)?;
+        term.negate();
+        result = result.checked_add(&term)?;
+        if term.magnitude_le_28() {
+            break;
+        }
+    }
+    Some(result)
+}
+
+/// sin(r) for 0 <= r < 2π, with the quadrant steps done against the 56-place π.
+fn sin_reduced(mut r: DecWide) -> Option<DecWide> {
+    let mut negate = false;
+    if !wide_lt(&r, &PI_WIDE)? {
+        // sin(r) = -sin(r - π)
+        r = wide_sub(&r, &PI_WIDE)?;
+        negate = true;
+    }
+    if wide_lt(&HALF_PI_WIDE, &r)? {
+        // sin(r) = sin(π - r)
+        r = wide_sub(&PI_WIDE, &r)?;
+    }
+    let mut result = if wide_lt(&QUARTER_PI_WIDE, &r)? {
+        // sin(r) = cos(π/2 - r)
+        cos_series(&wide_sub(&HALF_PI_WIDE, &r)?)?
+    } else {
+        sin_series(&r)?
+    };
+    if negate {
+        result.negate();
+    }
+    Some(result)
+}
+
+/// cos(r) for 0 <= r < 2π, with the quadrant steps done against the 56-place π.
+fn cos_reduced(mut r: DecWide) -> Option<DecWide> {
+    let mut negate = false;
+    if !wide_lt(&r, &PI_WIDE)? {
+        // cos(r) = -cos(r - π)
+        r = wide_sub(&r, &PI_WIDE)?;
+        negate = !negate;
+    }
+    if wide_lt(&HALF_PI_WIDE, &r)? {
+        // cos(r) = -cos(π - r)
+        r = wide_sub(&PI_WIDE, &r)?;
+        negate = !negate;
+    }
+    let mut result = if wide_lt(&QUARTER_PI_WIDE, &r)? {
+        // cos(r) = sin(π/2 - r)
+        sin_series(&wide_sub(&HALF_PI_WIDE, &r)?)?
+    } else {
+        cos_series(&r)?
+    };
+    if negate {
+        result.negate();
+    }
+    Some(result)
+}
+
+/// Rounds `value` to a `Decimal` and removes trailing zeros.
+fn finish_trig(value: &DecWide) -> Option<Decimal> {
+    let mut out = value.to_decimal()?;
     out.normalize_assign();
     Some(out)
+}
+
+/// Compute sin(x) using 192-bit intermediate precision.
+pub(crate) fn sin_wide(value: &Decimal) -> Option<Decimal> {
+    if value.is_zero() {
+        return Some(Decimal::ZERO);
+    }
+    let abs = value.abs();
+    let mut result = if abs < BELOW_QUARTER_PI {
+        sin_series(&DecWide::from_decimal(&abs))?
+    } else {
+        sin_reduced(reduce_to_two_pi(value)?)?
+    };
+    if value.is_sign_negative() {
+        result.negate();
+    }
+    finish_trig(&result)
 }
 
 /// Compute cos(x) using 192-bit intermediate precision.
@@ -968,42 +1110,65 @@ pub(crate) fn cos_wide(value: &Decimal) -> Option<Decimal> {
     if value.is_zero() {
         return Some(Decimal::ONE);
     }
+    let abs = value.abs();
+    if abs < BELOW_QUARTER_PI {
+        return finish_trig(&cos_series(&DecWide::from_decimal(&abs))?);
+    }
+    finish_trig(&cos_reduced(reduce_to_two_pi(value)?)?)
+}
+
+/// Compute tan(x) as sin(x) / cos(x) in 192-bit precision, rounded to a `Decimal` once. `None` if the
+/// result is too large for a `Decimal`.
+pub(crate) fn tan_wide(value: &Decimal) -> Option<Decimal> {
+    if value.is_zero() {
+        return Some(Decimal::ZERO);
+    }
+    let abs = value.abs();
+    let (sin, cos) = if abs < BELOW_QUARTER_PI {
+        let x = DecWide::from_decimal(&abs);
+        (sin_series(&x)?, cos_series(&x)?)
+    } else {
+        let r = reduce_to_two_pi(value)?;
+        (sin_reduced(r.clone())?, cos_reduced(r)?)
+    };
+    let mut result = div_to_decimal(&sin, &cos)?;
     if value.is_sign_negative() {
-        return cos_wide(&(-*value));
+        result = -result;
     }
-    if *value >= Decimal::TWO_PI {
-        let adjusted = value.checked_rem(Decimal::TWO_PI)?;
-        return cos_wide(&adjusted);
+    Some(result)
+}
+
+/// `a / b` rounded to a `Decimal` once, without trailing zeros. `None` if `b` is zero or the quotient
+/// doesn't fit in a `Decimal`. The quotient is taken from a 28-digit `Decimal` reciprocal of `b`
+/// refined by one Newton step, r₁ = r₀(2 - b·r₀), which leaves about 56 correct digits.
+fn div_to_decimal(a: &DecWide, b: &DecWide) -> Option<Decimal> {
+    if b.is_zero() {
+        return None;
     }
-    if *value >= Decimal::PI {
-        return cos_wide(&(*value - Decimal::PI)).map(|x| -x);
+    if a.is_zero() {
+        return Some(Decimal::ZERO);
     }
-    if *value > Decimal::QUARTER_PI {
-        return sin_wide(&(Decimal::HALF_PI - *value));
+    // n is b's mantissa with the decimal point moved so that 0.5 <= n < 10, i.e. b = n * 10^(point - b.scale).
+    let upper = upper_word_6(&b.data);
+    let bits = upper as u32 * 32 + (32 - b.data[upper].leading_zeros());
+    let point = bits * 30103 / 100000;
+    let n = DecWide {
+        data: b.data,
+        scale: point,
+        negative: false,
+    };
+    let r0 = DecWide::from_decimal(&Decimal::ONE.checked_div(n.to_decimal()?)?);
+    let r1 = r0.checked_mul(&wide_sub(&DecWide::from_decimal(&Decimal::TWO), &n.checked_mul(&r0)?)?)?;
+    let mut quotient = a.checked_mul(&r1)?;
+    quotient.negative = a.negative != b.negative;
+    // a / b = (a / n) * 10^(b.scale - point)
+    let scale = quotient.scale as i64 - (b.scale as i64 - point as i64);
+    if scale < 0 {
+        // At least 10 times the 192-bit mantissa: far beyond Decimal::MAX.
+        return None;
     }
-
-    let x_wide = DecWide::from_decimal(value);
-    let x2 = x_wide.checked_mul(&x_wide)?;
-
-    // cos(x) = 1 - x²/2! + x⁴/4! - ...
-    // term_{n+1} = -term_n * x² / ((2n+1)(2n+2))
-    let mut result = DecWide::one();
-    let mut term = DecWide::one();
-
-    for n in 0..50u32 {
-        let d = (2 * n + 1) * (2 * n + 2);
-        term = term.checked_mul(&x2)?.checked_div_u32(d)?;
-        term.negate();
-        result = result.checked_add(&term)?;
-
-        if term.magnitude_le_28() {
-            break;
-        }
-    }
-
-    let mut out = result.to_decimal()?;
-    out.normalize_assign();
-    Some(out)
+    quotient.scale = scale as u32;
+    finish_trig(&quotient)
 }
 
 #[cfg(test)]

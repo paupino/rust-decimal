@@ -657,12 +657,8 @@ fn test_checked_tan() {
     let test_cases = &[
         // Tan(0)
         ("0", Some("0")),
-        // Tan(PI/2)
-        ("1.5707963267948966192313216916", None),
         // Tan(PI)
         ("3.1415926535897932384626433833", Some("0")),
-        // Tan(3PI/2)
-        ("4.7123889803846898576939650749", None),
         // Tan(2PI)
         ("6.2831853071795864769252867666", Some("0")),
         // Tan(1) ~= 1.5574077246549022305069748074583601730872507723815200383839466056
@@ -700,6 +696,91 @@ fn test_checked_tan() {
         } else {
             assert!(tan.is_none(), "Unexpected result for tan({})", input);
         }
+    }
+}
+
+#[test]
+fn test_trig_results_are_correctly_rounded() {
+    // (x, sin(x), cos(x), tan(x)), each the exact value rounded to the last digit a Decimal can hold.
+    let test_cases = &[
+        (
+            "1",
+            "0.8414709848078965066525023216",
+            "0.5403023058681397174009366074",
+            "1.5574077246549022305069748075",
+        ),
+        (
+            "100",
+            "-0.5063656411097587936565576105",
+            "0.862318872287683934101938514",
+            "-0.5872139151569290766778096356",
+        ),
+        (
+            "-100",
+            "0.5063656411097587936565576105",
+            "0.862318872287683934101938514",
+            "0.5872139151569290766778096356",
+        ),
+        (
+            "1234567.891",
+            "-0.4951048886050573562855103389",
+            "-0.8688332114274717033212869171",
+            "0.5698503258083471982679836303",
+        ),
+        (
+            "-79228162514264.337593543950335",
+            "-0.8936532452367083775933568513",
+            "0.4487581500963515152033542435",
+            "-1.9913916773318429361541059001",
+        ),
+        (
+            "100000000000000000000",
+            "-0.6452512852657808442058117113",
+            "0.7639704044417283004001468027",
+            "-0.844602463019884254184093234",
+        ),
+        (
+            "79228162514264337593543950335",
+            "0.8753832556517298517600511989",
+            "-0.4834295767995356907034052511",
+            "-1.8107772003671303142498240912",
+        ),
+        (
+            "0.0000000000000000000000000001",
+            "0.0000000000000000000000000001",
+            "1",
+            "0.0000000000000000000000000001",
+        ),
+    ];
+    for &(x, sin, cos, tan) in test_cases {
+        let x = Decimal::from_str(x).unwrap();
+        assert_eq!(x.checked_sin(), Some(Decimal::from_str(sin).unwrap()), "sin({x})");
+        assert_eq!(x.checked_cos(), Some(Decimal::from_str(cos).unwrap()), "cos({x})");
+        assert_eq!(x.checked_tan(), Some(Decimal::from_str(tan).unwrap()), "tan({x})");
+    }
+}
+
+#[test]
+fn test_tan_close_to_an_odd_multiple_of_half_pi() {
+    // These Decimals are 4.0e-29 below π/2 and 1.9e-29 below 3π/2, so tan is large but finite, as
+    // f64::tan(FRAC_PI_2) is. Within about 1e-20 of such a point the result can be a few units off in
+    // its last digit, as the distance to the point only has 56 decimal places.
+    let test_cases = &[
+        ("1.5707963267948966192313216916", "25156320052992586843308997627"),
+        ("-1.5707963267948966192313216916", "-25156320052992586843308997627"),
+        ("4.7123889803846898576939650749", "51936379629159848763421120931"),
+    ];
+    for &(x, expected) in test_cases {
+        let x = Decimal::from_str(x).unwrap();
+        let expected = Decimal::from_str(expected).unwrap();
+        let actual = x
+            .checked_tan()
+            .unwrap_or_else(|| panic!("tan({x}): expected about {expected}, got None"));
+        let tolerance = (expected * Decimal::new(1, 27)).abs();
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "tan({x}): {actual} is not within {tolerance} of {expected}"
+        );
     }
 }
 
