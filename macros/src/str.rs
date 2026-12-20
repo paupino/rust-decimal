@@ -198,11 +198,15 @@ const fn parse_10(is_positive: bool, src: &[u8], exp: i32) -> ParseResult<'_> {
 
     // parse optional 10’s exponent
     if let Some([b'e' | b'E', rest @ ..]) = more {
-        let (rest, exp_is_positive) = if let [sign @ b'-' | sign @ b'+', signed @ ..] = rest {
+        let (mut rest, exp_is_positive) = if let [sign @ b'-' | sign @ b'+', signed @ ..] = rest {
             (signed, *sign == b'+')
         } else {
             (rest, true)
         };
+        // Rust literals allow `_` before the first exponent digit, e.g. `1e_5`
+        while let [b'_', digits @ ..] = rest {
+            rest = digits
+        }
         // if this gives Some more, we’ll return that below
         let (e_part, _, _more) = parse_bytes_inner(10, rest, 0);
         more = _more;
@@ -338,6 +342,20 @@ mod test {
                 Err(ParseError::InvalidExp(exp)),
                 "{value}, exp {exp}"
             );
+        }
+    }
+
+    #[test]
+    fn exponent_accepts_leading_underscores() {
+        for (value, expected) in [
+            ("1e_5", Decimal::new(100_000, 0)),
+            ("1e+_5", Decimal::new(100_000, 0)),
+            ("1e-_5", Decimal::new(1, 5)),
+            ("1E_5", Decimal::new(100_000, 0)),
+            ("1e__5", Decimal::new(100_000, 0)),
+            ("1e1_0", Decimal::new(10_000_000_000, 0)),
+        ] {
+            assert_eq!(parse_dec(value, 0), Ok(expected), "{value}");
         }
     }
 
