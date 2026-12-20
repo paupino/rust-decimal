@@ -1,6 +1,7 @@
 [tasks.test-maths]
 dependencies = [
     "test-maths-default",
+    "test-maths-std",
     "test-maths-nopanic",
     "test-maths-wide",
 ]
@@ -8,6 +9,10 @@ dependencies = [
 [tasks.test-maths-default]
 command = "cargo"
 args = ["test", "--workspace", "--no-default-features", "--features=maths", "maths"]
+
+[tasks.test-maths-std]
+command = "cargo"
+args = ["test", "--workspace", "--features=maths", "maths"]
 
 [tasks.test-maths-nopanic]
 command = "cargo"

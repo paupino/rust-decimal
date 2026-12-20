@@ -214,6 +214,7 @@ assert_eq!(dec!(1.23), Decimal::new(123, 2));
 The `maths` feature enables additional complex mathematical functions such as `pow`, `ln`, `enf`, `exp` etc.
 Documentation detailing the additional functions can be found on the
 [`MathematicalOps`](https://docs.rs/rust_decimal/latest/rust_decimal/trait.MathematicalOps.html) trait.
+When combined with the `std` feature (enabled by default), it also implements `num_traits::real::Real` for `Decimal`.
 
 Please note that `ln` and `log10` will panic on invalid input with `checked_ln` and `checked_log10` the preferred
 functions

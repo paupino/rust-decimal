@@ -623,3 +623,32 @@ fn it_handles_i128_min_safely() {
     assert!(result.is_err());
     assert_eq!(result.err().unwrap(), Error::LessThanMinimumPossibleValue);
 }
+
+#[test]
+fn num_cast_preserves_floats_and_large_integers() {
+    use num_traits::NumCast;
+
+    let dec = |s: &str| Decimal::from_str(s).expect("valid decimal literal");
+
+    assert_eq!(<Decimal as NumCast>::from(0.1_f64), Some(dec("0.1")));
+    assert_eq!(<Decimal as NumCast>::from(-3.25_f64), Some(dec("-3.25")));
+    assert_eq!(<Decimal as NumCast>::from(f64::NAN), None);
+    assert_eq!(<Decimal as NumCast>::from(f64::INFINITY), None);
+    assert_eq!(<Decimal as NumCast>::from(f64::NEG_INFINITY), None);
+
+    assert_eq!(
+        <Decimal as NumCast>::from(9_007_199_254_740_993_u64),
+        Some(dec("9007199254740993"))
+    );
+    assert_eq!(
+        <Decimal as NumCast>::from(79_228_162_514_264_337_593_543_950_000_i128),
+        Some(dec("79228162514264337593543950000"))
+    );
+    assert_eq!(<Decimal as NumCast>::from(i64::MAX), Some(dec("9223372036854775807")));
+    assert_eq!(<Decimal as NumCast>::from(i64::MIN), Some(dec("-9223372036854775808")));
+    assert_eq!(<Decimal as NumCast>::from(u64::MAX), Some(dec("18446744073709551615")));
+    assert_eq!(<Decimal as NumCast>::from(Decimal::MAX), Some(Decimal::MAX));
+    assert_eq!(<Decimal as NumCast>::from(Decimal::MIN), Some(Decimal::MIN));
+    assert_eq!(<Decimal as NumCast>::from(i128::MAX), None);
+    assert_eq!(<Decimal as NumCast>::from(u128::MAX), None);
+}
