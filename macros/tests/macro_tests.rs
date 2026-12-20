@@ -62,6 +62,8 @@ fn it_can_parse_scientific_decimal() {
         (dec!(-1.2e+6), "-1200000"),
         (dec!(12e-6), "0.000012"),
         (dec!(-1.2e-6), "-0.0000012"),
+        (dec!(1e_5), "100000"),
+        (dec!(1e-_5), "0.00001"),
     ];
     for &(a, b) in tests {
         assert_eq!(a.to_string(), b);
