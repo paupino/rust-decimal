@@ -75,6 +75,7 @@ fn mul_with_scale_above_max_does_not_panic() {
         );
         for (x, y) in [(a, b), (b, a)] {
             if let CalculationResult::Ok(d) = mul_impl(&x, &y) {
+                assert!(!d.is_zero() || !d.is_sign_negative());
                 assert!(d.scale() <= Decimal::MAX_SCALE && d.mantissa().unsigned_abs() <= MANTISSA_MAX);
             }
         }

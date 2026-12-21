@@ -481,14 +481,16 @@ fn it_can_remassign() {
 
 #[test]
 fn it_does_not_return_negative_zero_from_wide_multiplication() {
-    let y = Decimal::new(1, 20);
-    for (x, expected) in [
-        (-5_000_000_000_i64, "0.0000000000000000000000000000"),
-        (-5, "0.0000000000000000000000000000"),
+    // Products that fit in 32 bits, fit in 64 bits, or need more than 64 bits.
+    for (x, y, scale) in [
+        (-5, 1, 20),
+        (-5_000_000_000, 1, 20),
+        (-5_000_000_000, 5_000_000_000, 28),
     ] {
-        let x = Decimal::new(x, 20);
+        let x = Decimal::new(x, scale);
+        let y = Decimal::new(y, scale);
         let product = x * y;
-        assert_eq!(expected, product.to_string(), "{x} * {y}");
+        assert_eq!("0.0000000000000000000000000000", product.to_string(), "{x} * {y}");
         assert!(!product.is_sign_negative(), "{x} * {y} is negative zero");
         let checked = x.checked_mul(y).unwrap();
         assert!(!checked.is_sign_negative(), "checked_mul({x}, {y}) is negative zero");
@@ -499,6 +501,6 @@ fn it_does_not_return_negative_zero_from_wide_multiplication() {
     // Positive operands are unaffected.
     assert_eq!(
         "0.0000000000000000000000000000",
-        (Decimal::new(5_000_000_000, 20) * y).to_string()
+        (Decimal::new(5_000_000_000, 20) * Decimal::new(1, 20)).to_string()
     );
 }
