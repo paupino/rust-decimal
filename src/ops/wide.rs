@@ -353,6 +353,19 @@ impl DecWide {
         }
     }
 
+    /// Subtract `other` from `self`, keeping 192-bit precision.
+    pub fn checked_sub(&self, other: &DecWide) -> Option<DecWide> {
+        let mut negated = other.clone();
+        negated.negate();
+        self.checked_add(&negated)
+    }
+
+    /// Returns true if the value is negative and non-zero.
+    #[inline]
+    pub const fn is_negative(&self) -> bool {
+        self.negative && !self.is_zero()
+    }
+
     pub const fn one() -> DecWide {
         DecWide::from_decimal(&Decimal::ONE)
     }

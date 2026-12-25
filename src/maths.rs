@@ -1,3 +1,4 @@
+use crate::ops::wide::DecWide;
 use crate::prelude::*;
 use num_traits::pow::Pow;
 
@@ -360,21 +361,20 @@ impl MathematicalOps for Decimal {
 
             let next = (result + self / result) / Decimal::TWO;
             if next == result {
-                return Some(next);
+                // Rounding in the division above can let the iteration settle on a fixed
+                // point one unit in the last place away from the closest representable
+                // root, so compare the estimate against its immediate neighbors.
+                return Some(closest_root(next, self));
             }
             if let Some(last) = previous {
                 // Match value and scale: rounding depends on the estimate's representation.
                 if next == last && next.scale() == last.scale() {
                     let (low, high) = if next < result { (next, result) } else { (result, next) };
-                    let residual = |x: Decimal| {
-                        x.checked_mul(x)
-                            .and_then(|square| square.checked_sub(*self))
-                            .map(|difference| difference.abs())
-                    };
-                    return Some(match (residual(low), residual(high)) {
-                        (Some(low_error), Some(high_error)) if high_error < low_error => high,
-                        _ => low,
-                    });
+                    return Some(
+                        closest_candidate([&low, &high].into_iter(), self)
+                            .copied()
+                            .unwrap_or(low),
+                    );
                 }
             }
             previous = Some(result);
@@ -665,6 +665,54 @@ impl Pow<f64> for Decimal {
     fn pow(self, rhs: f64) -> Self::Output {
         MathematicalOps::powf(&self, rhs)
     }
+}
+
+/// The residual |x * x - n| at 192-bit precision. Candidate roots that sit on either
+/// side of the true root can have residuals too small to survive the rounding of a
+/// `Decimal` multiplication, so the comparison is made wide instead.
+fn sqrt_residual(x: &Decimal, n: &Decimal) -> Option<DecWide> {
+    let wide = DecWide::from_decimal(x);
+    let square = wide.checked_mul(&wide)?;
+    let target = DecWide::from_decimal(n);
+    let mut difference = square.checked_sub(&target)?;
+    if difference.is_negative() {
+        difference.negate();
+    }
+    Some(difference)
+}
+
+/// Returns the candidate with the smallest residual |x * x - n|. Ties keep the first
+/// candidate. Returns `None` when no residual can be computed.
+fn closest_candidate<'a, I>(candidates: I, n: &Decimal) -> Option<&'a Decimal>
+where
+    I: Iterator<Item = &'a Decimal>,
+{
+    let mut best: Option<(DecWide, &Decimal)> = None;
+    for candidate in candidates {
+        if let Some(residual) = sqrt_residual(candidate, n) {
+            match &best {
+                None => best = Some((residual, candidate)),
+                Some((best_residual, _)) => {
+                    if let Some(difference) = residual.checked_sub(best_residual) {
+                        if difference.is_negative() {
+                            best = Some((residual, candidate));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Compares a converged estimate against the representable candidates one unit in the
+/// last place either side of it and returns the one closest to the true root of `n`.
+fn closest_root(estimate: Decimal, n: &Decimal) -> Decimal {
+    let ulp = Decimal::new(1, estimate.scale());
+    let higher = estimate.checked_add(ulp);
+    let lower = estimate.checked_sub(ulp);
+    let candidates = core::iter::once(&estimate).chain(higher.iter()).chain(lower.iter());
+    closest_candidate(candidates, n).copied().unwrap_or(estimate)
 }
 
 #[cfg(test)]
