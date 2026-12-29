@@ -2406,12 +2406,12 @@ fn scale_fraction(mantissa: u64, shift: u32) -> ([u32; 3], u32) {
     // value < 2^int_bits, so 10^s <= 2^(96 - int_bits) always fits; s + 1 might.
     let int_bits = 64 - m.leading_zeros() as i32 - k as i32;
     let est = ((((96 - int_bits) * 1233) >> 12) as u32).min(Decimal::MAX_SCALE);
-    for s in (est.saturating_sub(1)..=(est + 1).min(Decimal::MAX_SCALE)).rev() {
+    for s in (est..=(est + 1).min(Decimal::MAX_SCALE)).rev() {
         if let Some(q) = round_shift(m, s, k) {
             return if q == [0; 3] { ([0; 3], 0) } else { (q, s) };
         }
     }
-    unreachable!("a scale within one of the estimate always fits in 96 bits")
+    unreachable!("the estimated scale always fits in 96 bits")
 }
 
 /// Computes `round_half_up(mantissa * 10^scale / 2^shift)`, or `None` if it needs more than 96 bits.

@@ -459,6 +459,17 @@ fn it_converts_from_f64() {
 }
 
 #[test]
+fn it_converts_from_f64_rounding_once() {
+    use num_traits::FromPrimitive;
+
+    // Rounded once from the exact binary expansion, not from an already rounded value.
+    assert_eq!(
+        "0.0000000002111487029235087",
+        Decimal::from_f64(2.1114870292350874e-10).unwrap().to_string()
+    );
+}
+
+#[test]
 fn it_converts_from_f64_limits() {
     use num_traits::FromPrimitive;
 
@@ -531,9 +542,11 @@ fn it_converts_from_f64_retaining_bits_rounded_to_nearest() {
         (1e-10_f64, "0.0000000001000000000000000036"),
         (0.5_f64, "0.5"),
         (0.75_f64, "0.75"),
+        // Exact expansion fits the scale limit but not 96 bits.
+        (20_000_000.1_f64, "20000000.100000001490116119385"),
         // Exactly representable with 29 decimal places: a tie, which rounds up.
         (1.862645149230957e-9_f64, "0.0000000018626451492309570313"),
-        // Near the 96 bit limit, where the scale drops below 28.
+        // Non-negative binary exponent: an exact integer, so the scale is 0.
         (1e28_f64, "9999999999999999583119736832"),
         // Values that underflow the maximum scale.
         (1.5e-28_f64, "0.0000000000000000000000000002"),
