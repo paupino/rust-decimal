@@ -217,6 +217,21 @@ fn test_sqrt_closest_representable_root() {
 }
 
 #[test]
+fn test_sqrt_estimate_more_than_one_unit_away() {
+    // The iteration stops two units in the last place away from each of these roots.
+    let test_cases = &[
+        ("28", "5.2915026221291811810032315073"),
+        ("44.8", "6.6932802122726043838253762063"),
+        ("4865.71379", "69.754668589277950923309509233"),
+    ];
+    for case in test_cases {
+        let a = Decimal::from_str(case.0).unwrap();
+        let expected = Decimal::from_str(case.1).unwrap();
+        assert_eq!(expected, a.sqrt().unwrap(), "sqrt({})", case.0);
+    }
+}
+
+#[test]
 fn test_exp() {
     let test_cases = &[
         ("20", "485165195.40979027796910683071"),

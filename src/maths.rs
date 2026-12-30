@@ -705,14 +705,20 @@ where
     best.map(|(_, candidate)| candidate)
 }
 
-/// Compares a converged estimate against the representable candidates one unit in the
-/// last place either side of it and returns the one closest to the true root of `n`.
-fn closest_root(estimate: Decimal, n: &Decimal) -> Decimal {
+/// Returns the representable value at the scale of `estimate` that is closest to the true root
+/// of `n`. The iteration can stop more than one unit in the last place away from it, so keep
+/// stepping towards the root until neither neighbor is closer.
+fn closest_root(mut estimate: Decimal, n: &Decimal) -> Decimal {
     let ulp = Decimal::new(1, estimate.scale());
-    let higher = estimate.checked_add(ulp);
-    let lower = estimate.checked_sub(ulp);
-    let candidates = core::iter::once(&estimate).chain(higher.iter()).chain(lower.iter());
-    closest_candidate(candidates, n).copied().unwrap_or(estimate)
+    loop {
+        let higher = estimate.checked_add(ulp);
+        let lower = estimate.checked_sub(ulp);
+        let candidates = core::iter::once(&estimate).chain(higher.iter()).chain(lower.iter());
+        match closest_candidate(candidates, n) {
+            Some(closest) if *closest != estimate => estimate = *closest,
+            _ => return estimate,
+        }
+    }
 }
 
 #[cfg(test)]
