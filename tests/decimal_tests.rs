@@ -2689,7 +2689,9 @@ fn round_sf_large_digits_does_not_overflow() {
 
 #[test]
 fn round_sf_does_not_exceed_max_scale() {
-    let value = Decimal::new(1, 20).round_sf_with_strategy(12, RoundingStrategy::MidpointAwayFromZero).unwrap();
+    let value = Decimal::new(1, 20)
+        .round_sf_with_strategy(12, RoundingStrategy::MidpointAwayFromZero)
+        .unwrap();
     assert!(value.scale() <= Decimal::MAX_SCALE);
     assert_eq!(value.to_string(), "0.0000000000000000000100000000");
 }
