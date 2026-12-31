@@ -2171,13 +2171,31 @@ impl FromPrimitive for Decimal {
 
     fn from_f32(n: f32) -> Option<Decimal> {
         // By default, we remove excess bits. This allows 0.1_f64 == dec!(0.1).
-        from_f32(n, true)
+        from_f32(n, true).map(|d| drop_last_digit_if(d, |shorter| shorter.to_f32() == Some(n)))
     }
 
     fn from_f64(n: f64) -> Option<Decimal> {
         // By default, we remove excess bits. This allows 0.1_f64 == dec!(0.1).
-        from_f64(n, true)
+        from_f64(n, true).map(|d| drop_last_digit_if(d, |shorter| shorter.to_f64() == Some(n)))
     }
+}
+
+/// Rounds away the last fractional digit if `is_same_float` holds for the result.
+///
+/// Removing the excess bits keeps up to 8 digits of an `f32` and 16 of an `f64`. A float doesn't
+/// always determine that many, in which case the last one is noise: `0.15_f32` is
+/// 0.1500000059..., which has the 8 digits 0.15000001. If the value without that digit still
+/// converts to the same float then the digit carries no information.
+#[inline]
+fn drop_last_digit_if(value: Decimal, is_same_float: impl Fn(&Decimal) -> bool) -> Decimal {
+    let scale = value.scale();
+    if scale == 0 {
+        return value;
+    }
+    let shorter = value
+        .round_dp_with_strategy(scale - 1, RoundingStrategy::MidpointAwayFromZero)
+        .normalize();
+    if is_same_float(&shorter) { shorter } else { value }
 }
 
 #[inline]
