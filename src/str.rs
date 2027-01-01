@@ -214,6 +214,23 @@ pub(crate) fn fmt_scientific_notation(
         exponent = 0;
     }
 
+    // If the precision leaves out some of the digits then round to the nearest value (ties to
+    // even), the same as `{:.N}` and the primitive float types, rather than truncating.
+    if let Some(precision) = f.precision() {
+        if chars.len() > precision + 1 {
+            let dropped = (chars.len() - precision - 1) as u32;
+            let [lo, mid, hi] = value.mantissa_array3();
+            let rounded = Decimal::from_parts(lo, mid, hi, false, dropped).round_dp(0);
+            exponent += dropped as isize;
+            chars.clear();
+            let mut working = rounded.mantissa_array3();
+            while !is_all_zero(&working) {
+                let remainder = div_by_u32(&mut working, 10u32);
+                chars.push(char::from(b'0' + remainder as u8));
+            }
+        }
+    }
+
     // First of all, apply scientific notation rules. That is:
     //  1. If non-zero digit comes first, move decimal point left so that e is a positive integer
     //  2. If decimal point comes first, move decimal point right until after the first non-zero digit
@@ -255,14 +272,14 @@ pub(crate) fn fmt_scientific_notation(
             rep = chars.iter().collect::<String>();
         }
     } else if len > 1 {
-        // If the number is just trailing zeros then we treat it like 0 precision
-        if chars.iter().take(len - 1).all(|c| *c == '0') {
-            rep = chars.iter().skip(len - 1).collect::<String>();
-        } else {
-            // Otherwise, we need to insert a decimal place and make it a scientific number
-            chars.insert(len - 1, '.');
-            rep = chars.iter().rev().collect::<String>();
+        // Without a precision, trailing zeros are dropped, as `{:e}` does for integers and floats
+        let trailing_zeros = chars.iter().take_while(|c| **c == '0').count();
+        chars.drain(..trailing_zeros);
+        if chars.len() > 1 {
+            // Insert a decimal place to make it a scientific number
+            chars.insert(chars.len() - 1, '.');
         }
+        rep = chars.iter().rev().collect::<String>();
         exponent += (len - 1) as isize;
     } else {
         rep = chars.iter().collect::<String>();
@@ -500,31 +517,7 @@ fn handle_full_128<const POINT: bool, const NEG: bool, const ROUND: bool>(
                     let next = *next;
                     if POINT && scale >= 28 {
                         if ROUND {
-                            // If it is an underscore at the rounding position we require slightly different handling to look ahead another digit
-                            if next == b'_' {
-                                // Skip consecutive underscores to find the next actual character
-                                let mut remaining_bytes = bytes;
-                                let mut next_char = None;
-                                let mut after_char: &[u8] = &[];
-                                while let Some((n, rest)) = remaining_bytes.split_first() {
-                                    if *n != b'_' {
-                                        next_char = Some(*n);
-                                        after_char = rest;
-                                        break;
-                                    }
-                                    remaining_bytes = rest;
-                                }
-
-                                if let Some(ch) = next_char {
-                                    // Skip underscores and use the next character for rounding
-                                    maybe_round(data, ch, after_char, scale, POINT, NEG)
-                                } else {
-                                    handle_data::<NEG, true>(data, scale)
-                                }
-                            } else {
-                                // Otherwise, we round as usual
-                                maybe_round(data, next, bytes, scale, POINT, NEG)
-                            }
+                            maybe_round(data, next, bytes, scale, POINT, NEG)
                         } else {
                             exact_tail::<NEG>(data, scale, next, bytes)
                         }
@@ -582,7 +575,12 @@ fn maybe_round(
 ) -> Result<Decimal, Error> {
     let digit = match next_byte {
         b'0'..=b'9' => u32::from(next_byte - b'0'),
-        b'_' => 0, // This is perhaps an error case, but keep this here for compatibility
+        // A separator carries no value, so the first digit after it decides the rounding.
+        // Anything else is rejected when validating the remaining bytes below.
+        b'_' => match skip_separators(remaining) {
+            [b @ b'0'..=b'9', ..] => u32::from(b - b'0'),
+            _ => 0,
+        },
         b'.' if !point => 0,
         b => return tail_invalid_digit(b),
     };

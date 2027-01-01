@@ -465,6 +465,29 @@ fn it_converts_from_f32() {
 }
 
 #[test]
+fn it_converts_from_f32_without_a_digit_the_float_does_not_determine() {
+    use num_traits::FromPrimitive;
+
+    for (input, expected) in [
+        (0.15_f32, "0.15"),
+        (1.06_f32, "1.06"),
+        (1.07_f32, "1.07"),
+        (-1.19_f32, "-1.19"),
+        (1.0000001_f32, "1.0000001"),
+        (1.2345678_f32, "1.2345678"),
+    ] {
+        assert_eq!(expected, Decimal::from_f32(input).unwrap().to_string());
+        assert_eq!(expected, Decimal::try_from(input).unwrap().to_string());
+    }
+
+    // An f32 determines any six digits.
+    for cents in 0..1_000_000 {
+        let expected = Decimal::new(cents, 2);
+        assert_eq!(expected, Decimal::from_f32(cents as f32 / 100.0).unwrap());
+    }
+}
+
+#[test]
 fn it_converts_from_f32_limits() {
     use num_traits::FromPrimitive;
 
@@ -531,6 +554,34 @@ fn it_converts_from_f64() {
 }
 
 #[test]
+fn it_converts_from_f64_without_a_digit_the_float_does_not_determine() {
+    use num_traits::FromPrimitive;
+
+    for (input, expected) in [
+        (4307.404_f64, "4307.404"),
+        (4328400.98_f64, "4328400.98"),
+        (-4316570.17386_f64, "-4316570.17386"),
+        (4435461380891.98_f64, "4435461380891.98"),
+        (1.000000000000001_f64, "1.000000000000001"),
+        (1234.567890123456_f64, "1234.567890123456"),
+    ] {
+        assert_eq!(expected, Decimal::from_f64(input).unwrap().to_string());
+        assert_eq!(expected, Decimal::try_from(input).unwrap().to_string());
+    }
+}
+
+#[test]
+fn it_converts_from_f64_rounding_once() {
+    use num_traits::FromPrimitive;
+
+    // Rounded once from the exact binary expansion, not from an already rounded value.
+    assert_eq!(
+        "0.0000000002111487029235087",
+        Decimal::from_f64(2.1114870292350874e-10).unwrap().to_string()
+    );
+}
+
+#[test]
 fn it_converts_from_f64_limits() {
     use num_traits::FromPrimitive;
 
@@ -576,7 +627,7 @@ fn it_converts_from_f64_retaining_bits() {
         (0.1_f64, "0.1000000000000000055511151231"),
         (2_f64, "2"),
         (4.000_f64, "4"),
-        (5.1_f64, "5.0999999999999996447286321175"),
+        (5.1_f64, "5.0999999999999996447286321199"),
     ];
 
     for &(input, expected) in &tests {
@@ -584,6 +635,63 @@ fn it_converts_from_f64_retaining_bits() {
             expected,
             Decimal::from_f64_retain(input).unwrap().to_string(),
             "from_f64_retain({input})"
+        );
+    }
+}
+
+#[test]
+fn it_converts_from_f64_retaining_bits_rounded_to_nearest() {
+    // Expected values are the exact binary expansion of each f64, rounded once (half up) to the
+    // largest scale that fits in 96 bits. Issue #845.
+    let tests = [
+        (7.9_f64, "7.9000000000000003552713678801"),
+        (-7.9_f64, "-7.9000000000000003552713678801"),
+        (6.3_f64, "6.2999999999999998223643160600"),
+        (1.0_f64 / 3.0, "0.3333333333333333148296162562"),
+        (0.3_f64, "0.2999999999999999888977697537"),
+        (1.0_f64 + f64::EPSILON, "1.0000000000000002220446049250"),
+        (123456.789_f64, "123456.78900000000430736690760"),
+        (1e-10_f64, "0.0000000001000000000000000036"),
+        (0.5_f64, "0.5"),
+        (0.75_f64, "0.75"),
+        // Exact expansion fits the scale limit but not 96 bits.
+        (20_000_000.1_f64, "20000000.100000001490116119385"),
+        // Exactly representable with 29 decimal places: a tie, which rounds up.
+        (1.862645149230957e-9_f64, "0.0000000018626451492309570313"),
+        // Non-negative binary exponent: an exact integer, so the scale is 0.
+        (1e28_f64, "9999999999999999583119736832"),
+        // Values that underflow the maximum scale.
+        (1.5e-28_f64, "0.0000000000000000000000000002"),
+        (f64::MIN_POSITIVE, "0"),
+        (5e-324_f64, "0"),
+    ];
+
+    for &(input, expected) in &tests {
+        assert_eq!(
+            expected,
+            Decimal::from_f64_retain(input).unwrap().to_string(),
+            "from_f64_retain({input:e})"
+        );
+    }
+
+    assert!(Decimal::from_f64_retain(-0.0).unwrap().is_sign_negative());
+}
+
+#[test]
+fn it_converts_from_f32_retaining_bits_rounded_to_nearest() {
+    let tests = [
+        (7.9_f32, "7.900000095367431640625"),
+        (0.3_f32, "0.300000011920928955078125"),
+        (1e-10_f32, "0.0000000001000000013351431960"),
+        // Underflows the maximum scale, so the exact expansion is rounded once.
+        (1.4634649e-28_f32, "0.0000000000000000000000000001"),
+    ];
+
+    for &(input, expected) in &tests {
+        assert_eq!(
+            expected,
+            Decimal::from_f32_retain(input).unwrap().to_string(),
+            "from_f32_retain({input:e})"
         );
     }
 }
