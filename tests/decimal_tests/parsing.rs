@@ -195,6 +195,19 @@ fn it_deserializes_unbounded_scales_at_the_correct_midpoint() {
         (31, 4294967295500, 4294967296),
         (31, 18446744073709551615500, 18446744073709551616),
         (31, 79228162514264337593543950335, 79228162514264337593543950),
+        // The scale is a whole byte, so it goes on after 31
+        (32, 1, 0),
+        (32, 4999, 0),
+        (32, 5000, 1),
+        (32, 79228162514264337593543950335, 7922816251426433759354395),
+        (33, 1, 0),
+        (56, 79228162514264337593543950335, 8),
+        (57, 49999999999999999999999999999, 0),
+        (57, 50000000000000000000000000000, 1),
+        (57, 79228162514264337593543950335, 1),
+        (58, 79228162514264337593543950335, 0),
+        (60, 1, 0),
+        (255, 79228162514264337593543950335, 0),
     ];
     for &(scale, mantissa, rounded) in tests {
         for negative in [false, true] {
@@ -381,6 +394,48 @@ fn it_can_parse_numbers_and_round_correctly_with_underscore_separators_before_de
     for &(value, expected) in tests {
         assert_eq!(expected, Decimal::from_str(value).unwrap().to_string());
     }
+}
+
+#[test]
+fn it_rounds_on_the_first_digit_after_a_separator_past_the_last_fractional_digit() {
+    // A separator carries no value, so the first digit after it decides the rounding, the same as
+    // without the separator.
+    let tests = &[
+        // 64 bit mantissa
+        (
+            "0.0000_0000_0000_0000_0000_0000_0001_5",
+            "0.0000000000000000000000000002",
+        ),
+        ("0.0000000000000000000000000001_6", "0.0000000000000000000000000002"),
+        ("0.0000000000000000000000000001__6", "0.0000000000000000000000000002"),
+        ("-0.0000000000000000000000000001_5", "-0.0000000000000000000000000002"),
+        ("0.0000000000000000000000000000_5", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_4", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_49", "0.0000000000000000000000000001"),
+        ("0.0000000000000000000000000001_", "0.0000000000000000000000000001"),
+        // 96 bit mantissa
+        ("0.1234567890123456789012345678_5", "0.1234567890123456789012345679"),
+        ("0.1234567890123456789012345678_4", "0.1234567890123456789012345678"),
+    ];
+    for &(value, expected) in tests {
+        let without_separators = value.replace('_', "");
+        assert_eq!(
+            expected,
+            Decimal::from_str(&without_separators).unwrap().to_string(),
+            "{without_separators}"
+        );
+        assert_eq!(expected, Decimal::from_str(value).unwrap().to_string(), "{value}");
+    }
+
+    // Anything else after the separator is still rejected
+    assert_eq!(
+        Decimal::from_str("0.0000000000000000000000000001_x"),
+        Err(Error::InvalidCharacter)
+    );
+    assert_eq!(
+        Decimal::from_str("0.0000000000000000000000000001_."),
+        Err(Error::DuplicatedDecimalPoint)
+    );
 }
 
 #[test]
