@@ -60,15 +60,38 @@ pub trait MathematicalOps {
     /// `self` is so negative that the result underflows.
     fn checked_exp(&self) -> Option<Decimal>;
 
-    /// The estimated exponential function, e<sup>x</sup> using the `tolerance` provided as a hint
-    /// as to when to stop calculating. A larger tolerance will cause the number to stop calculating
-    /// sooner at the potential cost of a slightly less accurate result.
+    /// Estimates e<sup>x</sup>, using `tolerance` as a hint for when to stop calculating. A larger
+    /// tolerance may stop sooner, at the cost of accuracy. It is not a bound on the error: see
+    /// [`checked_exp_with_tolerance`](MathematicalOps::checked_exp_with_tolerance) for details.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the calculation for exp(|x|) overflows, including when `self` is very negative.
+    /// Use [`checked_exp_with_tolerance`](MathematicalOps::checked_exp_with_tolerance) to handle
+    /// these cases.
     fn exp_with_tolerance(&self, tolerance: Decimal) -> Decimal;
 
-    /// The estimated exponential function, e<sup>x</sup> using the `tolerance` provided as a hint
-    /// as to when to stop calculating. A larger tolerance will cause the number to stop calculating
-    /// sooner at the potential cost of a slightly less accurate result.
-    /// Returns `None` on overflow.
+    /// Estimates e<sup>x</sup>, returning `None` if the calculation for exp(|x|) overflows.
+    ///
+    /// `tolerance` is a hint for when to stop calculating, not a guaranteed error bound. The
+    /// stopping rule below describes the current implementation and may change.
+    ///
+    /// For positive `x`, the series starts at `1 + x`. After adding each subsequent term,
+    /// the calculation stops if that term is at most `tolerance` or the iteration limit is
+    /// reached. A smaller tolerance can include more terms, but the absolute error can
+    /// exceed the tolerance, for example when a large tolerance stops the series while its
+    /// terms are still growing, or because of rounding when the result is large. For negative
+    /// `x`, the method takes the reciprocal of the positive estimate obtained with the same
+    /// tolerance.
+    ///
+    /// ```
+    /// # use rust_decimal_macros::dec;
+    /// use rust_decimal::MathematicalOps;
+    ///
+    /// let tolerance = dec!(0.0000002);
+    /// let estimate = dec!(4).checked_exp_with_tolerance(tolerance).unwrap();
+    /// assert_eq!(estimate.round_dp(6), dec!(54.598150));
+    /// ```
     fn checked_exp_with_tolerance(&self, tolerance: Decimal) -> Option<Decimal>;
 
     /// Raise self to the given integer exponent: x<sup>y</sup>
