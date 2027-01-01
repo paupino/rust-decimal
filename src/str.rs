@@ -500,31 +500,7 @@ fn handle_full_128<const POINT: bool, const NEG: bool, const ROUND: bool>(
                     let next = *next;
                     if POINT && scale >= 28 {
                         if ROUND {
-                            // If it is an underscore at the rounding position we require slightly different handling to look ahead another digit
-                            if next == b'_' {
-                                // Skip consecutive underscores to find the next actual character
-                                let mut remaining_bytes = bytes;
-                                let mut next_char = None;
-                                let mut after_char: &[u8] = &[];
-                                while let Some((n, rest)) = remaining_bytes.split_first() {
-                                    if *n != b'_' {
-                                        next_char = Some(*n);
-                                        after_char = rest;
-                                        break;
-                                    }
-                                    remaining_bytes = rest;
-                                }
-
-                                if let Some(ch) = next_char {
-                                    // Skip underscores and use the next character for rounding
-                                    maybe_round(data, ch, after_char, scale, POINT, NEG)
-                                } else {
-                                    handle_data::<NEG, true>(data, scale)
-                                }
-                            } else {
-                                // Otherwise, we round as usual
-                                maybe_round(data, next, bytes, scale, POINT, NEG)
-                            }
+                            maybe_round(data, next, bytes, scale, POINT, NEG)
                         } else {
                             exact_tail::<NEG>(data, scale, next, bytes)
                         }
@@ -582,7 +558,12 @@ fn maybe_round(
 ) -> Result<Decimal, Error> {
     let digit = match next_byte {
         b'0'..=b'9' => u32::from(next_byte - b'0'),
-        b'_' => 0, // This is perhaps an error case, but keep this here for compatibility
+        // A separator carries no value, so the first digit after it decides the rounding.
+        // Anything else is rejected when validating the remaining bytes below.
+        b'_' => match skip_separators(remaining) {
+            [b @ b'0'..=b'9', ..] => u32::from(b - b'0'),
+            _ => 0,
+        },
         b'.' if !point => 0,
         b => return tail_invalid_digit(b),
     };

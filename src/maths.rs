@@ -60,15 +60,38 @@ pub trait MathematicalOps {
     /// `self` is so negative that the result underflows.
     fn checked_exp(&self) -> Option<Decimal>;
 
-    /// The estimated exponential function, e<sup>x</sup> using the `tolerance` provided as a hint
-    /// as to when to stop calculating. A larger tolerance will cause the number to stop calculating
-    /// sooner at the potential cost of a slightly less accurate result.
+    /// Estimates e<sup>x</sup>, using `tolerance` as a hint for when to stop calculating. A larger
+    /// tolerance may stop sooner, at the cost of accuracy. It is not a bound on the error: see
+    /// [`checked_exp_with_tolerance`](MathematicalOps::checked_exp_with_tolerance) for details.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the calculation for exp(|x|) overflows, including when `self` is very negative.
+    /// Use [`checked_exp_with_tolerance`](MathematicalOps::checked_exp_with_tolerance) to handle
+    /// these cases.
     fn exp_with_tolerance(&self, tolerance: Decimal) -> Decimal;
 
-    /// The estimated exponential function, e<sup>x</sup> using the `tolerance` provided as a hint
-    /// as to when to stop calculating. A larger tolerance will cause the number to stop calculating
-    /// sooner at the potential cost of a slightly less accurate result.
-    /// Returns `None` on overflow.
+    /// Estimates e<sup>x</sup>, returning `None` if the calculation for exp(|x|) overflows.
+    ///
+    /// `tolerance` is a hint for when to stop calculating, not a guaranteed error bound. The
+    /// stopping rule below describes the current implementation and may change.
+    ///
+    /// For positive `x`, the series starts at `1 + x`. After adding each subsequent term,
+    /// the calculation stops if that term is at most `tolerance` or the iteration limit is
+    /// reached. A smaller tolerance can include more terms, but the absolute error can
+    /// exceed the tolerance, for example when a large tolerance stops the series while its
+    /// terms are still growing, or because of rounding when the result is large. For negative
+    /// `x`, the method takes the reciprocal of the positive estimate obtained with the same
+    /// tolerance.
+    ///
+    /// ```
+    /// # use rust_decimal_macros::dec;
+    /// use rust_decimal::MathematicalOps;
+    ///
+    /// let tolerance = dec!(0.0000002);
+    /// let estimate = dec!(4).checked_exp_with_tolerance(tolerance).unwrap();
+    /// assert_eq!(estimate.round_dp(6), dec!(54.598150));
+    /// ```
     fn checked_exp_with_tolerance(&self, tolerance: Decimal) -> Option<Decimal>;
 
     /// Raise self to the given integer exponent: x<sup>y</sup>
@@ -153,6 +176,38 @@ pub trait MathematicalOps {
     /// Computes the checked tangent of a number (in radians).
     /// Returns None on limit.
     fn checked_tan(&self) -> Option<Decimal>;
+}
+
+/// Abramowitz & Stegun approximation of `erf(x)` for `x >= 0`, returning `None` if an
+/// intermediate value overflows.
+fn erf_positive(x: &Decimal) -> Option<Decimal> {
+    let one = Decimal::ONE;
+
+    let xa1 = x.checked_mul(Decimal::from_parts(705230784, 0, 0, false, 10))?;
+    let xa2 = x
+        .checked_powi(2)?
+        .checked_mul(Decimal::from_parts(422820123, 0, 0, false, 10))?;
+    let xa3 = x
+        .checked_powi(3)?
+        .checked_mul(Decimal::from_parts(92705272, 0, 0, false, 10))?;
+    let xa4 = x
+        .checked_powi(4)?
+        .checked_mul(Decimal::from_parts(1520143, 0, 0, false, 10))?;
+    let xa5 = x
+        .checked_powi(5)?
+        .checked_mul(Decimal::from_parts(2765672, 0, 0, false, 10))?;
+    let xa6 = x
+        .checked_powi(6)?
+        .checked_mul(Decimal::from_parts(430638, 0, 0, false, 10))?;
+
+    let sum = one
+        .checked_add(xa1)?
+        .checked_add(xa2)?
+        .checked_add(xa3)?
+        .checked_add(xa4)?
+        .checked_add(xa5)?
+        .checked_add(xa6)?;
+    one.checked_sub(one.checked_div(sum.checked_powi(16)?)?)
 }
 
 impl MathematicalOps for Decimal {
@@ -461,17 +516,10 @@ impl MathematicalOps for Decimal {
 
     fn erf(&self) -> Decimal {
         if self.is_sign_positive() {
-            let one = &Decimal::ONE;
-
-            let xa1 = self * Decimal::from_parts(705230784, 0, 0, false, 10);
-            let xa2 = self.powi(2) * Decimal::from_parts(422820123, 0, 0, false, 10);
-            let xa3 = self.powi(3) * Decimal::from_parts(92705272, 0, 0, false, 10);
-            let xa4 = self.powi(4) * Decimal::from_parts(1520143, 0, 0, false, 10);
-            let xa5 = self.powi(5) * Decimal::from_parts(2765672, 0, 0, false, 10);
-            let xa6 = self.powi(6) * Decimal::from_parts(430638, 0, 0, false, 10);
-
-            let sum = one + xa1 + xa2 + xa3 + xa4 + xa5 + xa6;
-            one - (one / sum.powi(16))
+            // For large inputs an intermediate term exceeds Decimal::MAX. By then
+            // 1 / sum^16 is far below the smallest representable Decimal, so the
+            // result rounds to exactly 1.
+            erf_positive(self).unwrap_or(Decimal::ONE)
         } else {
             -self.abs().erf()
         }
@@ -490,9 +538,16 @@ impl MathematicalOps for Decimal {
 
     fn checked_norm_pdf(&self) -> Option<Decimal> {
         let sqrt2pi = Decimal::from_parts_raw(2133383024, 2079885984, 1358845910, 1835008);
-        let factor = -self.checked_powi(2)?;
-        let factor = factor.checked_div(Decimal::TWO)?;
-        factor.checked_exp()?.checked_div(sqrt2pi)
+        // For large inputs x^2 overflows, and exp(-x^2 / 2) underflows; the density is then
+        // (to within Decimal's precision) zero.
+        let Some(square) = self.checked_powi(2) else {
+            return Some(Decimal::ZERO);
+        };
+        let factor = (-square).checked_div(Decimal::TWO)?;
+        match factor.checked_exp() {
+            Some(exp) => exp.checked_div(sqrt2pi),
+            None => Some(Decimal::ZERO),
+        }
     }
 
     fn sin(&self) -> Decimal {
