@@ -2,13 +2,73 @@ use crate::{
     Decimal,
     constants::{BYTES_TO_OVERFLOW_U64, MAX_SCALE, MAX_STR_BUFFER_SIZE, OVERFLOW_U96, WILL_OVERFLOW_U64},
     error::{Error, tail_error},
-    ops::array::{add_by_internal_flattened, add_one_internal, div_by_u32, is_all_zero, mul_by_u32},
+    ops::array::{add_by_internal_flattened, add_one_internal, div_by_u32, mul_by_u32},
 };
+
+#[cfg(feature = "alloc")]
+use crate::ops::array::is_all_zero;
 
 use arrayvec::{ArrayString, ArrayVec};
 
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
+
+/// The two digits of each number from 0 to 99, so that digits can be written two at a time.
+const DIGIT_PAIRS: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// As many zeros as the largest precision which is written as digits.
+const ZEROS: &str = "0000000000000000000000000000";
+const _: () = assert!(ZEROS.len() == MAX_SCALE as usize);
+
+/// Writes `value`, which is below 100, as two digits ending at `end`.
+#[inline]
+fn write_digit_pair(buffer: &mut [u8], end: usize, value: u32) {
+    // below 100, so this fits a usize of any width
+    let index = value as usize * 2;
+    buffer[end - 2..end].copy_from_slice(&DIGIT_PAIRS[index..index + 2]);
+}
+
+/// Writes the decimal digits of a 96 bit mantissa to the end of `buffer`, and returns the index of
+/// the first digit. Zero has no digits.
+///
+/// Above 64 bits, the 96 bit division gives nine digits at a time instead of one. The rest is done
+/// with native 64 bit division, two digits at a time.
+#[inline]
+fn write_mantissa_digits(mut working: [u32; 3], buffer: &mut [u8; MAX_STR_BUFFER_SIZE]) -> usize {
+    let mut start = buffer.len();
+    while working[2] != 0 {
+        // The quotient is at least 2^64 / 10^9, so there are digits before these nine: their
+        // leading zeros are digits too.
+        // a u32, not a usize, which may be too small for nine digits
+        let mut chunk = div_by_u32(&mut working, 1_000_000_000);
+        for _ in 0..4 {
+            write_digit_pair(buffer, start, chunk % 100);
+            chunk /= 100;
+            start -= 2;
+        }
+        start -= 1;
+        buffer[start] = b'0' + chunk as u8;
+    }
+    let mut low = (u64::from(working[1]) << 32) | u64::from(working[0]);
+    while low >= 100 {
+        write_digit_pair(buffer, start, (low % 100) as u32);
+        low /= 100;
+        start -= 2;
+    }
+    if low >= 10 {
+        write_digit_pair(buffer, start, low as u32);
+        start -= 2;
+    } else if low > 0 {
+        start -= 1;
+        buffer[start] = b'0' + low as u8;
+    }
+    start
+}
 
 // impl that doesn't allocate for serialization purposes.
 pub(crate) fn to_str_internal(
@@ -19,16 +79,13 @@ pub(crate) fn to_str_internal(
     // Get the scale - where we need to put the decimal point
     let scale = value.scale() as usize;
 
-    // Convert to a string and manipulate that (neg at front, inject decimal)
-    let mut chars = ArrayVec::<_, MAX_STR_BUFFER_SIZE>::new();
-    let mut working = value.mantissa_array3();
-    while !is_all_zero(&working) {
-        let remainder = div_by_u32(&mut working, 10u32);
-        chars.push(char::from(b'0' + remainder as u8));
-    }
-    while scale > chars.len() {
-        chars.push('0');
-    }
+    // The digits of the mantissa as ASCII, with leading zeros so that there is a digit for each
+    // place of the scale. A mantissa has at most 29 digits and the scale is at most 28. They are
+    // pushed one by one rather than as a `str`, as checking that they are UTF-8 costs more than
+    // that for the short numbers which are the most common.
+    let mut buffer = [b'0'; MAX_STR_BUFFER_SIZE];
+    let start = write_mantissa_digits(value.mantissa_array3(), &mut buffer).min(buffer.len() - scale);
+    let digits = &buffer[start..];
 
     let (prec, additional) = match precision {
         Some(prec) => {
@@ -42,8 +99,7 @@ pub(crate) fn to_str_internal(
         None => (scale, None),
     };
 
-    let len = chars.len();
-    let whole_len = len - scale;
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
     let mut rep = ArrayString::new();
     // Append the negative sign if necessary while also keeping track of the length of an "empty" string representation
     let empty_len = if append_sign && value.is_sign_negative() {
@@ -52,20 +108,20 @@ pub(crate) fn to_str_internal(
     } else {
         0
     };
-    for i in 0..whole_len + prec {
-        if i == len - scale {
-            if i == 0 {
-                rep.push('0');
-            }
-            rep.push('.');
-        }
-
-        if i >= len {
+    for &b in whole {
+        rep.push(char::from(b));
+    }
+    if prec > 0 {
+        if whole.is_empty() {
             rep.push('0');
-        } else {
-            let c = chars[len - i - 1];
-            rep.push(c);
         }
+        rep.push('.');
+        // A precision below the scale truncates, one above it pads with zeros.
+        let shown = prec.min(fraction.len());
+        for &b in &fraction[..shown] {
+            rep.push(char::from(b));
+        }
+        rep.push_str(&ZEROS[..prec - shown]);
     }
 
     // corner case for when we truncated everything in a low fractional
@@ -74,6 +130,63 @@ pub(crate) fn to_str_internal(
     }
 
     (rep, additional)
+}
+
+/// Writes `digits` followed by `zeros` more zeros, padded the same way as
+/// [`core::fmt::Formatter::pad_integral`] with an empty prefix, so the `#` flag has no effect. The
+/// precision has no upper bound, so the zeros are written directly rather than collected into a
+/// buffer first.
+pub(crate) fn pad_integral_with_trailing_zeros(
+    f: &mut core::fmt::Formatter<'_>,
+    is_nonnegative: bool,
+    digits: &str,
+    zeros: usize,
+) -> core::fmt::Result {
+    use core::fmt::{Alignment, Write};
+
+    fn write_zeros(f: &mut core::fmt::Formatter<'_>, mut n: usize) -> core::fmt::Result {
+        const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+        while n > 0 {
+            let chunk = n.min(ZEROS.len());
+            f.write_str(&ZEROS[..chunk])?;
+            n -= chunk;
+        }
+        Ok(())
+    }
+
+    fn write_fill(f: &mut core::fmt::Formatter<'_>, fill: char, n: usize) -> core::fmt::Result {
+        (0..n).try_for_each(|_| f.write_char(fill))
+    }
+
+    let sign = if !is_nonnegative {
+        "-"
+    } else if f.sign_plus() {
+        "+"
+    } else {
+        ""
+    };
+    let len = sign.len().saturating_add(digits.len()).saturating_add(zeros);
+    let padding = f.width().map_or(0, |width| width.saturating_sub(len));
+
+    // As with `pad_integral`, zero padding goes between the sign and the digits and ignores the
+    // alignment. Other padding is aligned to the right unless the formatter says otherwise.
+    if f.sign_aware_zero_pad() {
+        f.write_str(sign)?;
+        write_zeros(f, padding)?;
+        f.write_str(digits)?;
+        return write_zeros(f, zeros);
+    }
+    let (pre, post) = match f.align() {
+        Some(Alignment::Left) => (0, padding),
+        Some(Alignment::Center) => (padding / 2, padding.div_ceil(2)),
+        Some(Alignment::Right) | None => (padding, 0),
+    };
+    let fill = f.fill();
+    write_fill(f, fill, pre)?;
+    f.write_str(sign)?;
+    f.write_str(digits)?;
+    write_zeros(f, zeros)?;
+    write_fill(f, fill, post)
 }
 
 #[cfg(feature = "alloc")]
@@ -99,6 +212,23 @@ pub(crate) fn fmt_scientific_notation(
     if chars.is_empty() {
         chars.push('0');
         exponent = 0;
+    }
+
+    // If the precision leaves out some of the digits then round to the nearest value (ties to
+    // even), the same as `{:.N}` and the primitive float types, rather than truncating.
+    if let Some(precision) = f.precision() {
+        if chars.len() > precision + 1 {
+            let dropped = (chars.len() - precision - 1) as u32;
+            let [lo, mid, hi] = value.mantissa_array3();
+            let rounded = Decimal::from_parts(lo, mid, hi, false, dropped).round_dp(0);
+            exponent += dropped as isize;
+            chars.clear();
+            let mut working = rounded.mantissa_array3();
+            while !is_all_zero(&working) {
+                let remainder = div_by_u32(&mut working, 10u32);
+                chars.push(char::from(b'0' + remainder as u8));
+            }
+        }
     }
 
     // First of all, apply scientific notation rules. That is:
@@ -142,14 +272,14 @@ pub(crate) fn fmt_scientific_notation(
             rep = chars.iter().collect::<String>();
         }
     } else if len > 1 {
-        // If the number is just trailing zeros then we treat it like 0 precision
-        if chars.iter().take(len - 1).all(|c| *c == '0') {
-            rep = chars.iter().skip(len - 1).collect::<String>();
-        } else {
-            // Otherwise, we need to insert a decimal place and make it a scientific number
-            chars.insert(len - 1, '.');
-            rep = chars.iter().rev().collect::<String>();
+        // Without a precision, trailing zeros are dropped, as `{:e}` does for integers and floats
+        let trailing_zeros = chars.iter().take_while(|c| **c == '0').count();
+        chars.drain(..trailing_zeros);
+        if chars.len() > 1 {
+            // Insert a decimal place to make it a scientific number
+            chars.insert(chars.len() - 1, '.');
         }
+        rep = chars.iter().rev().collect::<String>();
         exponent += (len - 1) as isize;
     } else {
         rep = chars.iter().collect::<String>();
@@ -387,31 +517,7 @@ fn handle_full_128<const POINT: bool, const NEG: bool, const ROUND: bool>(
                     let next = *next;
                     if POINT && scale >= 28 {
                         if ROUND {
-                            // If it is an underscore at the rounding position we require slightly different handling to look ahead another digit
-                            if next == b'_' {
-                                // Skip consecutive underscores to find the next actual character
-                                let mut remaining_bytes = bytes;
-                                let mut next_char = None;
-                                let mut after_char: &[u8] = &[];
-                                while let Some((n, rest)) = remaining_bytes.split_first() {
-                                    if *n != b'_' {
-                                        next_char = Some(*n);
-                                        after_char = rest;
-                                        break;
-                                    }
-                                    remaining_bytes = rest;
-                                }
-
-                                if let Some(ch) = next_char {
-                                    // Skip underscores and use the next character for rounding
-                                    maybe_round(data, ch, after_char, scale, POINT, NEG)
-                                } else {
-                                    handle_data::<NEG, true>(data, scale)
-                                }
-                            } else {
-                                // Otherwise, we round as usual
-                                maybe_round(data, next, bytes, scale, POINT, NEG)
-                            }
+                            maybe_round(data, next, bytes, scale, POINT, NEG)
                         } else {
                             exact_tail::<NEG>(data, scale, next, bytes)
                         }
@@ -469,7 +575,12 @@ fn maybe_round(
 ) -> Result<Decimal, Error> {
     let digit = match next_byte {
         b'0'..=b'9' => u32::from(next_byte - b'0'),
-        b'_' => 0, // This is perhaps an error case, but keep this here for compatibility
+        // A separator carries no value, so the first digit after it decides the rounding.
+        // Anything else is rejected when validating the remaining bytes below.
+        b'_' => match skip_separators(remaining) {
+            [b @ b'0'..=b'9', ..] => u32::from(b - b'0'),
+            _ => 0,
+        },
         b'.' if !point => 0,
         b => return tail_invalid_digit(b),
     };
@@ -674,8 +785,8 @@ pub(crate) fn parse_str_radix_n(str: &str, radix: u32) -> Result<Decimal, Error>
                 len -= 1;
             }
             b'_' => {
-                // Must start with a number...
-                if coeff.is_empty() {
+                // Must start with a digit...
+                if !saw_digit {
                     return Err(crate::Error::InvalidLeadingChar);
                 }
                 offset += 1;
@@ -687,6 +798,10 @@ pub(crate) fn parse_str_radix_n(str: &str, radix: u32) -> Result<Decimal, Error>
 
     // If we exited before the end of the string then do some rounding if necessary
     if maybe_round && offset < bytes.len() {
+        // Discarding integer digits changes the magnitude rather than reducing precision.
+        if digits_before_dot < 0 {
+            return Err(crate::Error::ExceedsMaximumPossibleValue);
+        }
         let next_byte = bytes[offset];
         let digit = match next_byte {
             b'0'..=b'9' => {
@@ -1100,6 +1215,17 @@ mod test {
         let result = Decimal::from_str_radix("zzzzzzzzzzzzzzzzzzz.zzzzzzzzzzzzzzzzzzz", 36);
 
         assert_eq!(result, Err(Error::ExceedsMaximumPossibleValue));
+    }
+
+    #[test]
+    fn from_str_radix_allows_separator_after_leading_zero_and_rejects_without_digits() {
+        assert_eq!(Decimal::from_str_radix("0_1", 16), Ok(Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("-0_1", 16), Ok(-Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("0_0_f", 16), Ok(Decimal::from(15u32)));
+        assert_eq!(Decimal::from_str_radix("0_1", 2), Ok(Decimal::ONE));
+        assert_eq!(Decimal::from_str_radix("00_00", 16), Ok(Decimal::ZERO));
+        assert_eq!(Decimal::from_str_radix("_1", 16), Err(Error::InvalidLeadingChar));
+        assert_eq!(Decimal::from_str_radix("-_1", 16), Err(Error::InvalidLeadingChar));
     }
 
     #[test]
