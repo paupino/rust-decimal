@@ -10,6 +10,63 @@ use arrayvec::{ArrayString, ArrayVec};
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
+/// The two digits of each number from 0 to 99, so that digits can be written two at a time.
+const DIGIT_PAIRS: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// As many zeros as the largest precision which is written as digits.
+const ZEROS: &str = "0000000000000000000000000000";
+const _: () = assert!(ZEROS.len() == MAX_SCALE as usize);
+
+/// Writes `value`, which is below 100, as two digits ending at `end`.
+#[inline]
+fn write_digit_pair(buffer: &mut [u8], end: usize, value: u32) {
+    // below 100, so this fits a usize of any width
+    let index = value as usize * 2;
+    buffer[end - 2..end].copy_from_slice(&DIGIT_PAIRS[index..index + 2]);
+}
+
+/// Writes the decimal digits of a 96 bit mantissa to the end of `buffer`, and returns the index of
+/// the first digit. Zero has no digits.
+///
+/// Above 64 bits, the 96 bit division gives nine digits at a time instead of one. The rest is done
+/// with native 64 bit division, two digits at a time.
+#[inline]
+fn write_mantissa_digits(mut working: [u32; 3], buffer: &mut [u8; MAX_STR_BUFFER_SIZE]) -> usize {
+    let mut start = buffer.len();
+    while working[2] != 0 {
+        // The quotient is at least 2^64 / 10^9, so there are digits before these nine: their
+        // leading zeros are digits too.
+        // a u32, not a usize, which may be too small for nine digits
+        let mut chunk = div_by_u32(&mut working, 1_000_000_000);
+        for _ in 0..4 {
+            write_digit_pair(buffer, start, chunk % 100);
+            chunk /= 100;
+            start -= 2;
+        }
+        start -= 1;
+        buffer[start] = b'0' + chunk as u8;
+    }
+    let mut low = (u64::from(working[1]) << 32) | u64::from(working[0]);
+    while low >= 100 {
+        write_digit_pair(buffer, start, (low % 100) as u32);
+        low /= 100;
+        start -= 2;
+    }
+    if low >= 10 {
+        write_digit_pair(buffer, start, low as u32);
+        start -= 2;
+    } else if low > 0 {
+        start -= 1;
+        buffer[start] = b'0' + low as u8;
+    }
+    start
+}
+
 // impl that doesn't allocate for serialization purposes.
 pub(crate) fn to_str_internal(
     value: &Decimal,
@@ -19,16 +76,13 @@ pub(crate) fn to_str_internal(
     // Get the scale - where we need to put the decimal point
     let scale = value.scale() as usize;
 
-    // Convert to a string and manipulate that (neg at front, inject decimal)
-    let mut chars = ArrayVec::<_, MAX_STR_BUFFER_SIZE>::new();
-    let mut working = value.mantissa_array3();
-    while !is_all_zero(&working) {
-        let remainder = div_by_u32(&mut working, 10u32);
-        chars.push(char::from(b'0' + remainder as u8));
-    }
-    while scale > chars.len() {
-        chars.push('0');
-    }
+    // The digits of the mantissa as ASCII, with leading zeros so that there is a digit for each
+    // place of the scale. A mantissa has at most 29 digits and the scale is at most 28. They are
+    // pushed one by one rather than as a `str`, as checking that they are UTF-8 costs more than
+    // that for the short numbers which are the most common.
+    let mut buffer = [b'0'; MAX_STR_BUFFER_SIZE];
+    let start = write_mantissa_digits(value.mantissa_array3(), &mut buffer).min(buffer.len() - scale);
+    let digits = &buffer[start..];
 
     let (prec, additional) = match precision {
         Some(prec) => {
@@ -42,8 +96,7 @@ pub(crate) fn to_str_internal(
         None => (scale, None),
     };
 
-    let len = chars.len();
-    let whole_len = len - scale;
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
     let mut rep = ArrayString::new();
     // Append the negative sign if necessary while also keeping track of the length of an "empty" string representation
     let empty_len = if append_sign && value.is_sign_negative() {
@@ -52,20 +105,20 @@ pub(crate) fn to_str_internal(
     } else {
         0
     };
-    for i in 0..whole_len + prec {
-        if i == len - scale {
-            if i == 0 {
-                rep.push('0');
-            }
-            rep.push('.');
-        }
-
-        if i >= len {
+    for &b in whole {
+        rep.push(char::from(b));
+    }
+    if prec > 0 {
+        if whole.is_empty() {
             rep.push('0');
-        } else {
-            let c = chars[len - i - 1];
-            rep.push(c);
         }
+        rep.push('.');
+        // A precision below the scale truncates, one above it pads with zeros.
+        let shown = prec.min(fraction.len());
+        for &b in &fraction[..shown] {
+            rep.push(char::from(b));
+        }
+        rep.push_str(&ZEROS[..prec - shown]);
     }
 
     // corner case for when we truncated everything in a low fractional
