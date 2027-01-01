@@ -465,6 +465,29 @@ fn it_converts_from_f32() {
 }
 
 #[test]
+fn it_converts_from_f32_without_a_digit_the_float_does_not_determine() {
+    use num_traits::FromPrimitive;
+
+    for (input, expected) in [
+        (0.15_f32, "0.15"),
+        (1.06_f32, "1.06"),
+        (1.07_f32, "1.07"),
+        (-1.19_f32, "-1.19"),
+        (1.0000001_f32, "1.0000001"),
+        (1.2345678_f32, "1.2345678"),
+    ] {
+        assert_eq!(expected, Decimal::from_f32(input).unwrap().to_string());
+        assert_eq!(expected, Decimal::try_from(input).unwrap().to_string());
+    }
+
+    // An f32 determines any six digits.
+    for cents in 0..1_000_000 {
+        let expected = Decimal::new(cents, 2);
+        assert_eq!(expected, Decimal::from_f32(cents as f32 / 100.0).unwrap());
+    }
+}
+
+#[test]
 fn it_converts_from_f32_limits() {
     use num_traits::FromPrimitive;
 
@@ -527,6 +550,23 @@ fn it_converts_from_f64() {
             Decimal::try_from(input).unwrap().to_string(),
             "try_from({input})"
         );
+    }
+}
+
+#[test]
+fn it_converts_from_f64_without_a_digit_the_float_does_not_determine() {
+    use num_traits::FromPrimitive;
+
+    for (input, expected) in [
+        (4307.404_f64, "4307.404"),
+        (4328400.98_f64, "4328400.98"),
+        (-4316570.17386_f64, "-4316570.17386"),
+        (4435461380891.98_f64, "4435461380891.98"),
+        (1.000000000000001_f64, "1.000000000000001"),
+        (1234.567890123456_f64, "1234.567890123456"),
+    ] {
+        assert_eq!(expected, Decimal::from_f64(input).unwrap().to_string());
+        assert_eq!(expected, Decimal::try_from(input).unwrap().to_string());
     }
 }
 
