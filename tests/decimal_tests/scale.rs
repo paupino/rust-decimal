@@ -174,3 +174,101 @@ fn it_can_rescale() {
         assert_eq!(expected_scale, value.scale());
     }
 }
+
+#[test]
+fn it_does_not_return_negative_zero_when_the_integer_part_is_zero() {
+    // Issue #860: these matched `round` and returned "0", not "-0", once the result is zero
+    type Op = fn(Decimal) -> Decimal;
+    let tests: &[(&str, Op, &str)] = &[
+        ("-0.4", |d| d.trunc(), "0"),
+        ("-0.9999", |d| d.trunc(), "0"),
+        ("-0.4", |d| d.trunc_with_scale(0), "0"),
+        ("-0.004", |d| d.trunc_with_scale(2), "0.00"),
+        ("-0.4", |d| d.ceil(), "0"),
+        ("-0.9999", |d| d.ceil(), "0"),
+        (
+            "-0.4",
+            |mut d| {
+                d.rescale(0);
+                d
+            },
+            "0",
+        ),
+        (
+            "-0.00004",
+            |mut d| {
+                d.rescale(2);
+                d
+            },
+            "0.00",
+        ),
+        // Non-zero results keep their sign
+        ("-1.4", |d| d.trunc(), "-1"),
+        ("-1.4", |d| d.ceil(), "-1"),
+        ("-0.4", |d| d.floor(), "-1"),
+        ("-0.4", |d| d.round(), "0"),
+    ];
+
+    for &(value, op, expected) in tests {
+        let result = op(Decimal::from_str(value).unwrap());
+        assert_eq!(expected, result.to_string(), "Input: {value}");
+        if result.is_zero() {
+            assert!(result.is_sign_positive(), "Input: {value} returned negative zero");
+        }
+    }
+}
+
+#[test]
+fn it_caps_truncation_scale_without_changing_rescale() {
+    let mut negative_zero = Decimal::ZERO;
+    negative_zero.set_sign_negative(true);
+    assert!(negative_zero.is_sign_negative());
+
+    let tiny = Decimal::new(1, Decimal::MAX_SCALE);
+    let negative_tiny = Decimal::new(-1, Decimal::MAX_SCALE);
+    let mut over_scaled = tiny;
+    let mut negative_over_scaled = negative_tiny;
+    over_scaled.rescale(40);
+    negative_over_scaled.rescale(40);
+    assert_eq!(over_scaled.scale(), 40);
+    assert_eq!(negative_over_scaled.scale(), 40);
+
+    let cases = [
+        (Decimal::ZERO, Decimal::ZERO, Decimal::MAX_SCALE),
+        // An existing -0 comes back as 0, like any other truncation to zero
+        (negative_zero, Decimal::ZERO, Decimal::MAX_SCALE),
+        (tiny, tiny, Decimal::MAX_SCALE),
+        (negative_tiny, negative_tiny, Decimal::MAX_SCALE),
+        (over_scaled, tiny, Decimal::MAX_SCALE),
+        (negative_over_scaled, negative_tiny, Decimal::MAX_SCALE),
+        (Decimal::new(1, 1), Decimal::new(1, 1), Decimal::MAX_SCALE),
+        (Decimal::new(-1, 1), Decimal::new(-1, 1), Decimal::MAX_SCALE),
+        (Decimal::MAX, Decimal::MAX, 0),
+        (Decimal::MIN, Decimal::MIN, 0),
+        (
+            Decimal::from_str("11.76470588235294").unwrap(),
+            Decimal::from_str("11.76470588235294").unwrap(),
+            27,
+        ),
+        (
+            Decimal::from_str("-11.76470588235294").unwrap(),
+            Decimal::from_str("-11.76470588235294").unwrap(),
+            27,
+        ),
+    ];
+
+    for (input, expected, expected_scale) in cases {
+        for requested in [Decimal::MAX_SCALE, Decimal::MAX_SCALE + 1, 40, u32::MAX] {
+            let result = input.trunc_with_scale(requested);
+            assert_eq!(result.scale(), expected_scale, "requested scale: {requested}");
+            assert_eq!(result, expected);
+            assert_eq!(result.is_sign_negative(), expected.is_sign_negative());
+            let bytes = result.serialize();
+            let decoded = Decimal::deserialize(bytes);
+            assert_eq!(decoded.serialize(), bytes);
+            assert_eq!(decoded.scale(), result.scale());
+            assert_eq!(decoded.is_sign_negative(), result.is_sign_negative());
+            assert_eq!(decoded, expected);
+        }
+    }
+}

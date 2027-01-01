@@ -171,8 +171,8 @@ fn it_converts_to_f64_at_the_edges() {
 
 #[test]
 fn it_converts_negative_zero_to_negative_zero() {
-    for value in [-Decimal::ZERO, Decimal::from_str("-0.4").unwrap().trunc()] {
-        assert_eq!(value.to_string(), "-0");
+    for (value, display) in [(-Decimal::ZERO, "-0"), (-Decimal::from_str("0.0").unwrap(), "-0.0")] {
+        assert_eq!(value.to_string(), display);
         assert_eq!(value.to_f64().map(f64::to_bits), Some((-0.0f64).to_bits()), "{value:?}");
     }
 }
@@ -201,6 +201,69 @@ fn it_converts_to_f64_like_str_parse() {
                     let text = value.to_string();
                     let expected: f64 = text.parse().unwrap();
                     assert_eq!(value.to_f64(), Some(expected), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn it_converts_to_f32_nearest() {
+    let tests = [
+        // Just past a tie between two f32 values, but within half an f64 ulp of it, so rounding
+        // through f64 would land on the tie and then go the wrong way.
+        ("16777217.000000001", 16777218.0),
+        ("33554434.000000001", 33554436.0),
+        ("1.0000000596046447753906250001", 1.0000001),
+        // Ties resolve to the even significand, in both directions.
+        ("16777217", 16777216.0),
+        ("16777219", 16777220.0),
+        ("1.000000059604644775390625", 1.0),
+        // Either side of the single-division domain: mantissa 2^24 - 1 and 2^24 at scale 10, and
+        // 2^24 - 1 at scale 11.
+        ("0.0016777215", 0.0016777215),
+        ("0.0016777216", 0.0016777216),
+        ("0.00016777215", 0.00016777215),
+        // Rounding up carries into the next power of two.
+        ("0.99999999999", 1.0),
+        // The ends of the range.
+        ("79228162514264337593543950335", 7.9228163e28),
+        ("0.0000000000000000000000000001", 1e-28),
+    ];
+    for (value, expected) in tests {
+        assert_eq!(value.parse::<f32>().unwrap(), expected, "{value}: expectation");
+        let decimal = Decimal::from_str(value).unwrap();
+        assert_eq!(decimal.to_f32(), Some(expected), "{value}");
+        assert_eq!((-decimal).to_f32(), Some(-expected), "-{value}");
+        assert_eq!(f32::try_from(decimal).ok(), Some(expected), "{value}");
+    }
+    assert_eq!(Decimal::ZERO.to_f32().map(f32::to_bits), Some(0.0f32.to_bits()));
+    assert_eq!((-Decimal::ZERO).to_f32().map(f32::to_bits), Some((-0.0f32).to_bits()));
+}
+
+#[test]
+fn it_converts_to_f32_like_str_parse() {
+    // Same approach as `it_converts_to_f64_like_str_parse`, against the f32 parser.
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for width in 1..=96u32 {
+        for scale in 0..=28u32 {
+            for _ in 0..8 {
+                let random = (u128::from(next()) << 64) | u128::from(next());
+                let mantissa = (random & ((1u128 << width) - 1)) | (1u128 << (width - 1));
+                let lo = mantissa as u32;
+                let mid = (mantissa >> 32) as u32;
+                let hi = (mantissa >> 64) as u32;
+                for negative in [false, true] {
+                    let value = Decimal::from_parts(lo, mid, hi, negative, scale);
+                    let text = value.to_string();
+                    let expected: f32 = text.parse().unwrap();
+                    assert_eq!(value.to_f32(), Some(expected), "{text}");
                 }
             }
         }
@@ -269,6 +332,13 @@ fn it_converts_to_u64() {
         Decimal::from_str("18446744073709551615").unwrap().to_u64().unwrap()
     );
     assert_eq!(None, Decimal::from_str("18446744073709551616").unwrap().to_u64());
+    // Values that truncate to zero fit, as they do for to_i64 (#860)
+    assert_eq!(Some(0), Decimal::from_str("-0.5").unwrap().to_u64());
+    assert_eq!(Some(0), Decimal::from_str("-0.9999").unwrap().to_u64());
+    assert_eq!(Some(0), (-Decimal::ZERO).to_u64());
+    assert_eq!(None, Decimal::from_str("-1").unwrap().to_u64());
+    assert_eq!(Ok(0u8), u8::try_from(Decimal::from_str("-0.5").unwrap()));
+    assert!(u8::try_from(Decimal::from_str("-1.5").unwrap()).is_err());
 }
 
 #[test]
@@ -298,6 +368,8 @@ fn it_converts_to_u128() {
         ("-5", None),
         ("5.12345", Some(5u128)),
         ("-5.12345", None),
+        ("-0.5", Some(0u128)),
+        ("-0", Some(0u128)),
         ("18446744073709551615", Some(0xFFFF_FFFF_FFFF_FFFF)),
         ("18446744073709551616", Some(18446744073709551616u128)),
     ];
@@ -459,6 +531,17 @@ fn it_converts_from_f64() {
 }
 
 #[test]
+fn it_converts_from_f64_rounding_once() {
+    use num_traits::FromPrimitive;
+
+    // Rounded once from the exact binary expansion, not from an already rounded value.
+    assert_eq!(
+        "0.0000000002111487029235087",
+        Decimal::from_f64(2.1114870292350874e-10).unwrap().to_string()
+    );
+}
+
+#[test]
 fn it_converts_from_f64_limits() {
     use num_traits::FromPrimitive;
 
@@ -504,7 +587,7 @@ fn it_converts_from_f64_retaining_bits() {
         (0.1_f64, "0.1000000000000000055511151231"),
         (2_f64, "2"),
         (4.000_f64, "4"),
-        (5.1_f64, "5.0999999999999996447286321175"),
+        (5.1_f64, "5.0999999999999996447286321199"),
     ];
 
     for &(input, expected) in &tests {
@@ -512,6 +595,63 @@ fn it_converts_from_f64_retaining_bits() {
             expected,
             Decimal::from_f64_retain(input).unwrap().to_string(),
             "from_f64_retain({input})"
+        );
+    }
+}
+
+#[test]
+fn it_converts_from_f64_retaining_bits_rounded_to_nearest() {
+    // Expected values are the exact binary expansion of each f64, rounded once (half up) to the
+    // largest scale that fits in 96 bits. Issue #845.
+    let tests = [
+        (7.9_f64, "7.9000000000000003552713678801"),
+        (-7.9_f64, "-7.9000000000000003552713678801"),
+        (6.3_f64, "6.2999999999999998223643160600"),
+        (1.0_f64 / 3.0, "0.3333333333333333148296162562"),
+        (0.3_f64, "0.2999999999999999888977697537"),
+        (1.0_f64 + f64::EPSILON, "1.0000000000000002220446049250"),
+        (123456.789_f64, "123456.78900000000430736690760"),
+        (1e-10_f64, "0.0000000001000000000000000036"),
+        (0.5_f64, "0.5"),
+        (0.75_f64, "0.75"),
+        // Exact expansion fits the scale limit but not 96 bits.
+        (20_000_000.1_f64, "20000000.100000001490116119385"),
+        // Exactly representable with 29 decimal places: a tie, which rounds up.
+        (1.862645149230957e-9_f64, "0.0000000018626451492309570313"),
+        // Non-negative binary exponent: an exact integer, so the scale is 0.
+        (1e28_f64, "9999999999999999583119736832"),
+        // Values that underflow the maximum scale.
+        (1.5e-28_f64, "0.0000000000000000000000000002"),
+        (f64::MIN_POSITIVE, "0"),
+        (5e-324_f64, "0"),
+    ];
+
+    for &(input, expected) in &tests {
+        assert_eq!(
+            expected,
+            Decimal::from_f64_retain(input).unwrap().to_string(),
+            "from_f64_retain({input:e})"
+        );
+    }
+
+    assert!(Decimal::from_f64_retain(-0.0).unwrap().is_sign_negative());
+}
+
+#[test]
+fn it_converts_from_f32_retaining_bits_rounded_to_nearest() {
+    let tests = [
+        (7.9_f32, "7.900000095367431640625"),
+        (0.3_f32, "0.300000011920928955078125"),
+        (1e-10_f32, "0.0000000001000000013351431960"),
+        // Underflows the maximum scale, so the exact expansion is rounded once.
+        (1.4634649e-28_f32, "0.0000000000000000000000000001"),
+    ];
+
+    for &(input, expected) in &tests {
+        assert_eq!(
+            expected,
+            Decimal::from_f32_retain(input).unwrap().to_string(),
+            "from_f32_retain({input:e})"
         );
     }
 }

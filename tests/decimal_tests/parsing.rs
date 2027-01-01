@@ -195,6 +195,19 @@ fn it_deserializes_unbounded_scales_at_the_correct_midpoint() {
         (31, 4294967295500, 4294967296),
         (31, 18446744073709551615500, 18446744073709551616),
         (31, 79228162514264337593543950335, 79228162514264337593543950),
+        // The scale is a whole byte, so it goes on after 31
+        (32, 1, 0),
+        (32, 4999, 0),
+        (32, 5000, 1),
+        (32, 79228162514264337593543950335, 7922816251426433759354395),
+        (33, 1, 0),
+        (56, 79228162514264337593543950335, 8),
+        (57, 49999999999999999999999999999, 0),
+        (57, 50000000000000000000000000000, 1),
+        (57, 79228162514264337593543950335, 1),
+        (58, 79228162514264337593543950335, 0),
+        (60, 1, 0),
+        (255, 79228162514264337593543950335, 0),
     ];
     for &(scale, mantissa, rounded) in tests {
         for negative in [false, true] {
@@ -550,6 +563,69 @@ fn it_can_parse_different_radix() {
 }
 
 #[test]
+fn from_str_radix_integer_boundaries() {
+    fn encode_integer(mut value: u128, radix: u32) -> String {
+        let mut digits = Vec::new();
+        loop {
+            let digit = (value % u128::from(radix)) as u32;
+            digits.push(char::from_digit(digit, radix).unwrap());
+            value /= u128::from(radix);
+            if value == 0 {
+                break;
+            }
+        }
+        digits.into_iter().rev().collect()
+    }
+
+    let max = (1_u128 << 96) - 1;
+    for radix in (2..=36).filter(|&radix| radix != 10) {
+        for value in [0, 1, max - 1, max] {
+            let digits = encode_integer(value, radix);
+            let expected = Decimal::from_i128_with_scale(value as i128, 0);
+            for input in [
+                digits.clone(),
+                digits.to_uppercase(),
+                format!("+{digits}"),
+                format!("00{digits}"),
+            ] {
+                assert_eq!(
+                    Decimal::from_str_radix(&input, radix),
+                    Ok(expected),
+                    "{input} radix {radix}"
+                );
+            }
+            assert_eq!(
+                Decimal::from_str_radix(&format!("-{digits}"), radix),
+                Ok(-expected),
+                "negative {digits} radix {radix}"
+            );
+        }
+    }
+
+    for radix in (2..=36).filter(|&radix| radix != 10) {
+        for value in [max + 1, max * u128::from(radix)] {
+            let digits = encode_integer(value, radix);
+            let separated = digits
+                .chars()
+                .map(|digit| digit.to_string())
+                .collect::<Vec<_>>()
+                .join("_");
+            for input in [
+                digits.clone(),
+                digits.to_uppercase(),
+                format!("+{digits}"),
+                format!("-{digits}"),
+                format!("00{digits}"),
+                separated,
+                format!("{digits} hello"),
+            ] {
+                assert!(Decimal::from_str_radix(&input, radix).is_err(), "{input} radix {radix}");
+            }
+        }
+    }
+}
+
+#[test]
 fn from_str_radix_base2_97_ones_returns_error_not_panic() {
     // 97 binary ones → value exceeds Decimal::MAX; overflow check was after push so panicked
     let result = Decimal::from_str_radix(&"1".repeat(97), 2);
@@ -580,4 +656,49 @@ fn from_str_radix_base16_leading_zeros_do_not_corrupt_magnitude() {
         Ok(Decimal::from(152u32)),
         "0x98 should parse as 152"
     );
+}
+
+#[test]
+fn from_str_radix_allows_separators_after_leading_zeros_and_rejects_without_digits() {
+    assert_eq!(Decimal::from_str_radix("0_1", 16), Ok(Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("-0_1", 16), Ok(-Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("0_0_f", 16), Ok(Decimal::from(15u32)));
+    assert_eq!(Decimal::from_str_radix("0_1", 2), Ok(Decimal::ONE));
+    assert_eq!(Decimal::from_str_radix("00_00", 16), Ok(Decimal::ZERO));
+    assert_eq!(Decimal::from_str_radix("_1", 16), Err(Error::InvalidLeadingChar));
+    assert_eq!(Decimal::from_str_radix("-_1", 16), Err(Error::InvalidLeadingChar));
+}
+
+#[test]
+fn it_parses_long_runs_of_zeros_and_separators_on_a_small_stack() {
+    // Issue #840: the parser recursed once per leading zero or separator, which overflowed the
+    // stack (and aborted the process) for long runs, e.g. in debug builds or on spawned threads.
+    let run = 100_000;
+    let tests = vec![
+        ("0".repeat(run) + "1", "1"),
+        ("0".repeat(run) + ".25", "0.25"),
+        (format!("-{}7", "0_".repeat(run / 2)), "-7"),
+        (format!("1{}2", "_".repeat(run)), "12"),
+        (format!("0.{}5", "_".repeat(run)), "0.5"),
+        // Separators once the value no longer fits in 64 bits
+        (
+            format!("12345678901234567890{}1", "_".repeat(run)),
+            "123456789012345678901",
+        ),
+    ];
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            for (input, expected) in &tests {
+                assert_eq!(Decimal::from_str(input).unwrap().to_string(), *expected);
+                assert_eq!(Decimal::from_str_exact(input).unwrap().to_string(), *expected);
+            }
+            assert_eq!(
+                Decimal::from_str(&("0".repeat(run) + "x")),
+                Err(Error::InvalidCharacter)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

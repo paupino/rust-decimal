@@ -117,7 +117,10 @@ impl From<UnpackedDecimal> for Decimal {
 #[cfg_attr(feature = "diesel", derive(FromSqlRow, AsExpression), diesel(sql_type = Numeric))]
 #[cfg_attr(feature = "c-repr", repr(C))]
 #[cfg_attr(feature = "align16", repr(align(16)))]
-#[cfg_attr(feature = "bytemuck", derive(bytemuck_derive::Pod, bytemuck_derive::Zeroable))]
+// Not `Pod`: that would let safe code cast any 16 bytes into a `Decimal`, including a scale above 28
+// or set bits in the unused flag positions, which the rest of the crate assumes can't happen. A
+// `Decimal` can still be viewed as bytes; use `Decimal::deserialize` to build one from bytes.
+#[cfg_attr(feature = "bytemuck", derive(bytemuck_derive::NoUninit, bytemuck_derive::Zeroable))]
 // [`borsh::BorshDeserialize`] is implemented manually so that the result can be checked to be a
 // valid instance of [`Self`].
 #[cfg_attr(feature = "borsh", derive(borsh::BorshSerialize, borsh::BorshSchema))]
@@ -954,7 +957,9 @@ impl Decimal {
         self.set_sign_positive(!negative);
     }
 
-    /// An optimized method for changing the scale of a decimal number.
+    /// Sets the scale without changing the mantissa. This moves the decimal point
+    /// without rounding. The new scale determines how many fractional digits are displayed.
+    /// Use [`normalize`](Self::normalize) to remove trailing zeros.
     ///
     /// # Arguments
     ///
@@ -966,9 +971,10 @@ impl Decimal {
     /// # use rust_decimal::Decimal;
     /// #
     /// # fn main() -> Result<(), rust_decimal::Error> {
-    /// let mut one = Decimal::ONE;
-    /// one.set_scale(5)?;
-    /// assert_eq!(one.to_string(), "0.00001");
+    /// let mut scaled = Decimal::from(3850);
+    /// scaled.set_scale(3)?;
+    /// assert_eq!(scaled.mantissa(), 3850);
+    /// assert_eq!(scaled.to_string(), "3.850");
     /// #    Ok(())
     /// # }
     /// ```
@@ -1027,10 +1033,12 @@ impl Decimal {
         let mut array = [self.lo, self.mid, self.hi];
         let mut value_scale = self.scale();
         ops::array::rescale_internal(&mut array, &mut value_scale, scale);
-        self.lo = array[0];
-        self.mid = array[1];
-        self.hi = array[2];
-        self.flags = flags(self.is_sign_negative(), value_scale);
+        *self = Decimal::from_parts_raw(
+            array[0],
+            array[1],
+            array[2],
+            flags(self.is_sign_negative(), value_scale),
+        );
     }
 
     /// Returns a serialized version of the decimal number.
@@ -1081,7 +1089,7 @@ impl Decimal {
                 | ((bytes[1] as u32) << 8)
                 | ((bytes[2] as u32) << 16)
                 | ((bytes[3] as u32) << 24))
-                & 0x801F_0000,
+                & (SIGN_MASK | SCALE_MASK),
             lo: (bytes[4] as u32) | ((bytes[5] as u32) << 8) | ((bytes[6] as u32) << 16) | ((bytes[7] as u32) << 24),
             mid: (bytes[8] as u32) | ((bytes[9] as u32) << 8) | ((bytes[10] as u32) << 16) | ((bytes[11] as u32) << 24),
             hi: (bytes[12] as u32)
@@ -1089,16 +1097,15 @@ impl Decimal {
                 | ((bytes[14] as u32) << 16)
                 | ((bytes[15] as u32) << 24),
         };
-        // Scale must be bound to maximum precision. Only three values can be greater than this
+        // Scale must be bound to maximum precision, so drop the digits beyond it one at a time. The last one
+        // dropped decides the rounding.
         if raw.scale() > Self::MAX_SCALE {
             let mut bits = raw.mantissa_array3();
-            let (remainder, midpoint) = match raw.scale() {
-                29 => (ops::array::div_by_power::<1>(&mut bits), 5),
-                30 => (ops::array::div_by_power::<2>(&mut bits), 50),
-                31 => (ops::array::div_by_power::<3>(&mut bits), 500),
-                _ => (0, 5),
-            };
-            if remainder >= midpoint {
+            let mut digit = 0;
+            for _ in Self::MAX_SCALE..raw.scale() {
+                digit = ops::array::div_by_power::<1>(&mut bits);
+            }
+            if digit >= 5 {
                 ops::array::add_one_internal(&mut bits);
             }
             raw.lo = bits[0];
@@ -1160,16 +1167,17 @@ impl Decimal {
         let mut working = [self.lo, self.mid, self.hi];
         let mut working_scale = self.scale();
         ops::array::truncate_internal(&mut working, &mut working_scale, 0);
-        Decimal {
-            lo: working[0],
-            mid: working[1],
-            hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
-        }
+        Decimal::from_parts_raw(
+            working[0],
+            working[1],
+            working[2],
+            flags(self.is_sign_negative(), working_scale),
+        )
     }
 
     /// Returns a new `Decimal` with the fractional portion delimited by `scale`.
     /// This is a true truncation whereby no rounding is performed.
+    /// Requests above [`Self::MAX_SCALE`] are treated as [`Self::MAX_SCALE`].
     ///
     /// # Example
     ///
@@ -1186,15 +1194,16 @@ impl Decimal {
     /// ```
     #[must_use]
     pub fn trunc_with_scale(&self, scale: u32) -> Decimal {
+        let scale = scale.min(Self::MAX_SCALE);
         let mut working = [self.lo, self.mid, self.hi];
         let mut working_scale = self.scale();
         ops::array::truncate_internal(&mut working, &mut working_scale, scale);
-        Decimal {
-            lo: working[0],
-            mid: working[1],
-            hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
-        }
+        Decimal::from_parts_raw(
+            working[0],
+            working[1],
+            working[2],
+            flags(self.is_sign_negative(), working_scale),
+        )
     }
 
     /// Returns a new `Decimal` representing the fractional portion of the number.
@@ -1256,12 +1265,12 @@ impl Decimal {
         let mut working = [self.lo, self.mid, self.hi];
         let mut working_scale = scale;
         let had_fraction = ops::array::truncate_internal(&mut working, &mut working_scale, 0);
-        let floored = Decimal {
-            lo: working[0],
-            mid: working[1],
-            hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
-        };
+        let floored = Decimal::from_parts_raw(
+            working[0],
+            working[1],
+            working[2],
+            flags(self.is_sign_negative(), working_scale),
+        );
         if self.is_sign_negative() && had_fraction {
             floored - ONE
         } else {
@@ -1294,12 +1303,12 @@ impl Decimal {
         let mut working = [self.lo, self.mid, self.hi];
         let mut working_scale = scale;
         let had_fraction = ops::array::truncate_internal(&mut working, &mut working_scale, 0);
-        let truncated = Decimal {
-            lo: working[0],
-            mid: working[1],
-            hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
-        };
+        let truncated = Decimal::from_parts_raw(
+            working[0],
+            working[1],
+            working[2],
+            flags(self.is_sign_negative(), working_scale),
+        );
         if self.is_sign_positive() && had_fraction {
             truncated + ONE
         } else {
@@ -1831,6 +1840,11 @@ impl Decimal {
     }
 
     #[inline(always)]
+    pub(crate) const fn mantissa_u128(&self) -> u128 {
+        (self.lo as u128) | ((self.mid as u128) << 32) | ((self.hi as u128) << 64)
+    }
+
+    #[inline(always)]
     pub(crate) const fn mantissa_array4(&self) -> [u32; 4] {
         [self.lo, self.mid, self.hi, 0]
     }
@@ -2266,48 +2280,19 @@ fn base2_to_decimal(
     is64: bool,
     remove_excess_bits: bool,
 ) -> Option<Decimal> {
+    if exponent2 < 0 {
+        // The value is `mantissa / 2^-exponent2`. Scale it by the largest power of ten that
+        // keeps it within 96 bits, rounding exactly once.
+        let mantissa = u64::from(bits[0]) | (u64::from(bits[1]) << 32);
+        let (scaled, scale) = scale_fraction(mantissa, exponent2.unsigned_abs());
+        *bits = scaled;
+        return finish_base2_to_decimal(bits, -(scale as i32), positive, is64, remove_excess_bits);
+    }
+
     // 2^exponent2 = (10^exponent2)/(5^exponent2)
     //             = (5^-exponent2)*(10^exponent2)
     let mut exponent5 = -exponent2;
     let mut exponent10 = exponent2; // Ultimately, we want this for the scale
-
-    while exponent5 > 0 {
-        // Check to see if the mantissa is divisible by 2
-        if bits[0] & 0x1 == 0 {
-            exponent10 += 1;
-            exponent5 -= 1;
-
-            // We can divide by 2 without losing precision
-            let hi_carry = bits[2] & 0x1 == 1;
-            bits[2] >>= 1;
-            let mid_carry = bits[1] & 0x1 == 1;
-            bits[1] = (bits[1] >> 1) | if hi_carry { SIGN_MASK } else { 0 };
-            bits[0] = (bits[0] >> 1) | if mid_carry { SIGN_MASK } else { 0 };
-        } else {
-            // The mantissa is NOT divisible by 2. Therefore the mantissa should
-            // be multiplied by 5, unless the multiplication overflows.
-            exponent5 -= 1;
-
-            let mut temp = [bits[0], bits[1], bits[2]];
-            if ops::array::mul_by_u32(&mut temp, 5) == 0 {
-                // Multiplication succeeded without overflow, so copy result back
-                bits[0] = temp[0];
-                bits[1] = temp[1];
-                bits[2] = temp[2];
-            } else {
-                // Multiplication by 5 overflows. The mantissa should be divided
-                // by 2, and therefore will lose significant digits.
-                exponent10 += 1;
-
-                // Shift right
-                let hi_carry = bits[2] & 0x1 == 1;
-                bits[2] >>= 1;
-                let mid_carry = bits[1] & 0x1 == 1;
-                bits[1] = (bits[1] >> 1) | if hi_carry { SIGN_MASK } else { 0 };
-                bits[0] = (bits[0] >> 1) | if mid_carry { SIGN_MASK } else { 0 };
-            }
-        }
-    }
 
     // In order to divide the value by 5, it is best to multiply by 2/10.
     // Therefore, exponent10 is decremented, and the mantissa should be multiplied by 2
@@ -2345,20 +2330,18 @@ fn base2_to_decimal(
         }
     }
 
-    // In order to bring exponent up to -MAX_SCALE, the mantissa should
-    // be divided by 10 to compensate. If the exponent10 is too small, this
-    // will cause the mantissa to underflow and become 0.
-    while exponent10 < -(Decimal::MAX_SCALE as i32) {
-        let rem10 = ops::array::div_by_u32(bits, 10);
-        exponent10 += 1;
-        if ops::array::is_all_zero(bits) {
-            // Underflow, unable to keep dividing
-            exponent10 = 0;
-        } else if rem10 >= 5 {
-            ops::array::add_one_internal(bits);
-        }
-    }
+    finish_base2_to_decimal(bits, exponent10, positive, is64, remove_excess_bits)
+}
 
+/// Shared tail of `base2_to_decimal`: optionally removes the bits of precision the float does not
+/// guarantee, then assembles the `Decimal`. `exponent10` must be in `-MAX_SCALE..=0`.
+fn finish_base2_to_decimal(
+    bits: &mut [u32; 3],
+    mut exponent10: i32,
+    positive: bool,
+    is64: bool,
+    remove_excess_bits: bool,
+) -> Option<Decimal> {
     if remove_excess_bits {
         // This step is required in order to remove excess bits of precision from the
         // end of the bit representation, down to the precision guaranteed by the
@@ -2406,6 +2389,66 @@ fn base2_to_decimal(
     })
 }
 
+/// Computes `mantissa / 2^shift` as a 96-bit integer and a scale, using the largest scale up to
+/// `MAX_SCALE` for which the rounded result still fits in 96 bits. Stops early when the value is
+/// exactly representable. The only rounding is a single round-half-up at the end, so the result
+/// is the nearest representable value. A value that rounds to zero gets a scale of zero.
+fn scale_fraction(mantissa: u64, shift: u32) -> ([u32; 3], u32) {
+    if mantissa == 0 {
+        // trailing_zeros() of zero is 64, which would give a nonzero scale below.
+        return ([0; 3], 0);
+    }
+    let trailing = mantissa.trailing_zeros().min(shift);
+    let (m, k) = (mantissa >> trailing, shift - trailing);
+    // m / 2^k == m * 5^k / 10^k: exact at scale k (minimal, since m is odd).
+    if k <= Decimal::MAX_SCALE {
+        let p = u128::from(m) * 5_u128.pow(k);
+        if p >> 96 == 0 {
+            return ([p as u32, (p >> 32) as u32, (p >> 64) as u32], k);
+        }
+    }
+    // value < 2^int_bits, so 10^s <= 2^(96 - int_bits) always fits; s + 1 might.
+    let int_bits = 64 - m.leading_zeros() as i32 - k as i32;
+    let est = ((((96 - int_bits) * 1233) >> 12) as u32).min(Decimal::MAX_SCALE);
+    for s in (est..=(est + 1).min(Decimal::MAX_SCALE)).rev() {
+        if let Some(q) = round_shift(m, s, k) {
+            return if q == [0; 3] { ([0; 3], 0) } else { (q, s) };
+        }
+    }
+    unreachable!("the estimated scale always fits in 96 bits")
+}
+
+/// Computes `round_half_up(mantissa * 10^scale / 2^shift)`, or `None` if it needs more than 96 bits.
+/// `shift` must be at least 1.
+fn round_shift(mantissa: u64, scale: u32, shift: u32) -> Option<[u32; 3]> {
+    // mantissa < 2^64 and 10^28 < 2^94, so the scaled numerator needs at most 158 bits.
+    let mut numerator = [mantissa as u32, (mantissa >> 32) as u32, 0, 0, 0];
+    let mut remaining = scale as usize;
+    while remaining > 0 {
+        let step = remaining.min(9);
+        ops::array::mul_by_u32(&mut numerator, POWERS_10[step]);
+        remaining -= step;
+    }
+
+    let limb = |i: usize| numerator.get(i).copied().unwrap_or(0);
+    let word = (shift / 32) as usize;
+    let bit = shift % 32;
+    let mut quotient = [0u32; 5];
+    for (i, q) in quotient.iter_mut().enumerate() {
+        let high = if bit == 0 { 0 } else { limb(i + word + 1) << (32 - bit) };
+        *q = (limb(i + word) >> bit) | high;
+    }
+    // The bit just below the quotient decides the rounding.
+    let half_bit = shift - 1;
+    if (limb((half_bit / 32) as usize) >> (half_bit % 32)) & 1 == 1 {
+        ops::array::manage_add_by_internal(1, &mut quotient);
+    }
+    if quotient[3] != 0 || quotient[4] != 0 {
+        return None;
+    }
+    Some([quotient[0], quotient[1], quotient[2]])
+}
+
 impl Decimal {
     /// Converts this `Decimal` to an `i128`, truncating any fractional part.
     ///
@@ -2445,41 +2488,44 @@ impl Decimal {
             // without SSE2 would round the division twice, so those targets take the exact path.
             (mantissa as i64 as f64) / POWERS_10_F64[scale as usize]
         } else {
-            scaled_mantissa_to_f64(mantissa, scale)
+            scaled_mantissa_to_f64(mantissa, scale, f64::MANTISSA_DIGITS)
         };
         if self.is_sign_negative() { -magnitude } else { magnitude }
     }
 }
 
-/// The `f64` nearest to `mantissa / 10^scale`, ties to even, for `mantissa != 0` and
-/// `scale` in `1..=28`.
+/// `mantissa / 10^scale` rounded to `precision` significant bits, to nearest, ties to even, for
+/// `mantissa != 0`, `scale` in `1..=28` and `precision` in `1..=53`.
 ///
 /// `10^scale` is `5^scale * 2^scale`, so the division by `5^scale` is done exactly in integers
 /// and the power of two becomes an exponent adjustment. The mantissa is first shifted to the top
 /// of a `u128`; with `5^28 < 2^66` the quotient then has at least 62 bits, enough to round to a
 /// 53-bit significand with the remainder acting as the sticky bit.
+///
+/// The result lies between `1e-28` and `2^96`, well inside the normal range of both `f64` and
+/// `f32`, so it is exact in an `f64` and, for a `precision` of at most 24, also in an `f32`.
 #[inline]
-fn scaled_mantissa_to_f64(mantissa: u128, scale: u32) -> f64 {
+fn scaled_mantissa_to_f64(mantissa: u128, scale: u32, precision: u32) -> f64 {
     let shift = mantissa.leading_zeros();
     let numerator = mantissa << shift;
     let divisor = POWERS_5_U128[scale as usize];
     let quotient = numerator / divisor;
     let remainder = numerator % divisor;
 
-    // Round the quotient to 53 significant bits, to nearest, ties to even. The exact value is
-    // `quotient + remainder / divisor`, so the discarded part is the dropped low bits of the
-    // quotient plus a fraction that is nonzero exactly when the remainder is.
+    // Round the quotient to `precision` significant bits, to nearest, ties to even. The exact
+    // value is `quotient + remainder / divisor`, so the discarded part is the dropped low bits of
+    // the quotient plus a fraction that is nonzero exactly when the remainder is.
     let bits = 128 - quotient.leading_zeros();
-    let excess = bits - 53;
+    let excess = bits - precision;
     let mut significand = quotient >> excess;
     let dropped = quotient & ((1u128 << excess) - 1);
     let half = 1u128 << (excess - 1);
     if dropped > half || (dropped == half && (remainder != 0 || significand & 1 == 1)) {
-        // May carry to 2^53, which is still exactly representable.
+        // May carry to 2^precision, which is still exactly representable.
         significand += 1;
     }
 
-    // value = significand * 2^exponent. The exponent lies within -146..=40, so the power of two
+    // value = significand * 2^exponent. The exponent lies within -146..=69, so the power of two
     // is a normal f64 and the product is exact.
     let exponent = excess as i32 - shift as i32 - scale as i32;
     let power_of_two = f64::from_bits(((exponent + 1023) as u64) << 52);
@@ -2517,11 +2563,11 @@ impl ToPrimitive for Decimal {
     }
 
     fn to_u64(&self) -> Option<u64> {
-        if self.is_sign_negative() {
+        // Truncate first, like to_i64: -0.5 truncates to 0, which fits
+        let d = self.trunc();
+        if d.is_sign_negative() {
             return None;
         }
-
-        let d = self.trunc();
         if d.hi != 0 {
             // Overflow
             return None;
@@ -2531,36 +2577,53 @@ impl ToPrimitive for Decimal {
     }
 
     fn to_u128(&self) -> Option<u128> {
-        if self.is_sign_negative() {
+        // Truncate first, like to_i64: -0.5 truncates to 0, which fits
+        let d = self.trunc();
+        if d.is_sign_negative() {
             return None;
         }
-
-        let d = self.trunc();
         Some((u128::from(d.hi) << 64) | (u128::from(d.mid) << 32) | u128::from(d.lo))
     }
 
     fn to_f64(&self) -> Option<f64> {
         Some(self.as_f64())
     }
+
+    /// Returns the `f32` nearest to the decimal value, with ties resolved to the even significand.
+    ///
+    /// Rounding to `f64` first and then to `f32` could round twice, so the value is rounded to an
+    /// `f32` significand directly.
+    fn to_f32(&self) -> Option<f32> {
+        let mantissa = (u128::from(self.hi) << 64) | (u128::from(self.mid) << 32) | u128::from(self.lo);
+        let scale = self.scale();
+        let magnitude = if mantissa == 0 {
+            0.0
+        } else if scale == 0 {
+            if self.hi == 0 {
+                (mantissa as u64) as f32
+            } else {
+                mantissa as f32
+            }
+        } else if self.hi == 0 && self.mid == 0 && self.lo < (1 << 24) && scale <= 10 {
+            // Both operands are exact in f32, so a single division yields the nearest f32. On x87
+            // the division is done at a wider precision first, but one of at least 50 bits is
+            // enough for that second rounding to be harmless.
+            (self.lo as f32) / (POWERS_10_F64[scale as usize] as f32)
+        } else {
+            scaled_mantissa_to_f64(mantissa, scale, f32::MANTISSA_DIGITS) as f32
+        };
+        Some(if self.is_sign_negative() { -magnitude } else { magnitude })
+    }
 }
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
         let (rep, additional) = crate::str::to_str_internal(self, false, f.precision());
-        if let Some(additional) = additional {
-            // Use a stack buffer to avoid heap allocation.
-            // Decimal has a max scale of 28 and max 96-bit integer (29 digits), so the
-            // representation is at most ~32 chars + 28 zeros = 60 bytes. 64 is sufficient.
-            let mut value = arrayvec::ArrayString::<64>::new();
-            let _ = value.try_push_str(rep.as_str());
-            for _ in 0..additional {
-                if value.try_push('0').is_err() {
-                    break;
-                }
+        match additional {
+            Some(zeros) => {
+                crate::str::pad_integral_with_trailing_zeros(f, self.is_sign_positive(), rep.as_str(), zeros)
             }
-            f.pad_integral(self.is_sign_positive(), "", value.as_str())
-        } else {
-            f.pad_integral(self.is_sign_positive(), "", rep.as_str())
+            None => f.pad_integral(self.is_sign_positive(), "", rep.as_str()),
         }
     }
 }
@@ -2862,5 +2925,11 @@ mod tests {
     fn from_scientific_0e0() {
         let dec = Decimal::from_scientific_exact("0e0").unwrap();
         assert_eq!(dec, Decimal::ZERO);
+    }
+
+    #[test]
+    fn scale_fraction_zero_mantissa_has_zero_scale() {
+        // 0 / 2^70 would otherwise take the exact fast path with a nonzero scale.
+        assert_eq!(scale_fraction(0, 70), ([0; 3], 0));
     }
 }

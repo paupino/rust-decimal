@@ -422,6 +422,37 @@ fn it_rems_decimals() {
         // Legacy keeps sign from lhs operand
         ("-2", "2", "0"),
         ("-2", "-2", "0"),
+        // Divisors wider than 64 bits, where the dividend is scaled up (#844)
+        (
+            "4294967295",
+            "1.0000000000000000000000000000",
+            "0.0000000000000000000000000000",
+        ),
+        (
+            "-4294967295",
+            "-0.9999999999999999999999999998",
+            "-0.0000000000000000008589934590",
+        ),
+        (
+            "28176727251387154431.9",
+            "1.0000000000000000000000000000",
+            "0.9000000000000000000000000000",
+        ),
+        (
+            "79228162509363450437.571707007",
+            "-3689348814.5304168620",
+            "3330249154.4173981090",
+        ),
+        (
+            "-79228162498026665104779509760",
+            "-0.9999999999999999999999999999",
+            "-0.9228162498026665104779509767",
+        ),
+        (
+            "30067469916348959467393198512",
+            "0.2475880079723682054405095423",
+            "0.0000000002305843013508661246",
+        ),
     ];
     for &(a, b, c) in tests {
         rem(a, b, c);
@@ -446,4 +477,28 @@ fn it_can_remassign() {
     let mut c = &mut a;
     c %= &b;
     assert_eq!("1", a.to_string());
+}
+
+#[test]
+fn it_does_not_return_negative_zero_from_wide_multiplication() {
+    let y = Decimal::new(1, 20);
+    for (x, expected) in [
+        (-5_000_000_000_i64, "0.0000000000000000000000000000"),
+        (-5, "0.0000000000000000000000000000"),
+    ] {
+        let x = Decimal::new(x, 20);
+        let product = x * y;
+        assert_eq!(expected, product.to_string(), "{x} * {y}");
+        assert!(!product.is_sign_negative(), "{x} * {y} is negative zero");
+        let checked = x.checked_mul(y).unwrap();
+        assert!(!checked.is_sign_negative(), "checked_mul({x}, {y}) is negative zero");
+        let mut assigned = x;
+        assigned *= y;
+        assert!(!assigned.is_sign_negative(), "{x} *= {y} is negative zero");
+    }
+    // Positive operands are unaffected.
+    assert_eq!(
+        "0.0000000000000000000000000000",
+        (Decimal::new(5_000_000_000, 20) * y).to_string()
+    );
 }

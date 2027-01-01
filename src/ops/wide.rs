@@ -95,32 +95,9 @@ impl DecWide {
         let scale = self.scale + other.scale;
         let negative = self.negative ^ other.negative;
 
-        let mut product = Buf48 { data: [0u32; 12] };
-        let a = &self.data;
-        let b = &other.data;
-
-        let a_upper = upper_word_6(a);
-        let b_upper = upper_word_6(b);
-
-        for (i, &a_word) in a.iter().enumerate().take(a_upper + 1) {
-            if a_word == 0 {
-                continue;
-            }
-            let mut carry: u64 = 0;
-            for (j, &b_word) in b.iter().enumerate().take(b_upper + 1) {
-                let pos = i + j;
-                carry += (a_word as u64) * (b_word as u64) + (product.data[pos] as u64);
-                product.data[pos] = carry as u32;
-                carry >>= 32;
-            }
-            let mut pos = i + b_upper + 1;
-            while carry > 0 && pos < 12 {
-                carry += product.data[pos] as u64;
-                product.data[pos] = carry as u32;
-                carry >>= 32;
-                pos += 1;
-            }
-        }
+        let mut product = Buf48 {
+            data: mul_192(&self.data, &other.data),
+        };
 
         let mut upper = product.upper_word();
         let mut scale = scale as i32;
@@ -135,8 +112,7 @@ impl DecWide {
                 let mut u = upper_word_6(&data);
                 while excess > 0 {
                     let power_idx = (excess).min(MAX_I32_SCALE) as usize;
-                    let power = POWERS_10[power_idx];
-                    div_buf_by_power(&mut data, &mut u, power);
+                    div_buf_by_power(&mut data, &mut u, power_idx);
                     excess -= power_idx as i32;
                     scale -= power_idx as i32;
                 }
@@ -380,6 +356,16 @@ impl DecWide {
     pub const fn one() -> DecWide {
         DecWide::from_decimal(&Decimal::ONE)
     }
+
+    /// Rounds the value half to even to at most `max_scale` decimal places.
+    fn reduce_scale_to(&mut self, max_scale: u32) {
+        let mut upper = upper_word_6(&self.data);
+        while self.scale > max_scale {
+            let step = (self.scale - max_scale).min(MAX_I32_SCALE as u32);
+            div_buf_by_power(&mut self.data, &mut upper, step as usize);
+            self.scale -= step;
+        }
+    }
 }
 
 #[inline]
@@ -459,6 +445,38 @@ impl Buf48 {
     }
 }
 
+/// The full 384 bit product of two 192 bit mantissas, as 32 bit words (little-endian).
+///
+/// The words are multiplied in pairs, as three 64 bit limbs with 128 bit products: 9 multiplications
+/// instead of the 36 that 32 bit limbs need. Leading zero limbs are skipped.
+fn mul_192(a: &[u32; 6], b: &[u32; 6]) -> [u32; 12] {
+    let limbs = |words: &[u32; 6]| [0, 1, 2].map(|i| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32));
+    let a = limbs(a);
+    let b = limbs(b);
+    let a_len = a.iter().rposition(|it| *it != 0).map_or(0, |it| it + 1);
+    let b_len = b.iter().rposition(|it| *it != 0).map_or(0, |it| it + 1);
+
+    let mut product = [0u64; 6];
+    for (i, &a_limb) in a.iter().enumerate().take(a_len) {
+        let mut carry = 0u64;
+        for (j, &b_limb) in b.iter().enumerate().take(b_len) {
+            // At most (2^64 - 1)^2 + 2 * (2^64 - 1) = 2^128 - 1, so this cannot overflow.
+            let sum = u128::from(a_limb) * u128::from(b_limb) + u128::from(product[i + j]) + u128::from(carry);
+            product[i + j] = sum as u64;
+            carry = (sum >> 64) as u64;
+        }
+        // The rows before this one end below this limb, so it is still zero.
+        product[i + b_len] = carry;
+    }
+
+    let mut words = [0u32; 12];
+    for (i, limb) in product.iter().enumerate() {
+        words[2 * i] = *limb as u32;
+        words[2 * i + 1] = (*limb >> 32) as u32;
+    }
+    words
+}
+
 const fn upper_word_6(data: &[u32; 6]) -> usize {
     let mut i = 5;
     while i > 0 {
@@ -470,15 +488,47 @@ const fn upper_word_6(data: &[u32; 6]) -> usize {
     0
 }
 
-fn div_buf_by_power<const N: usize>(data: &mut [u32; N], upper: &mut usize, power: u32) {
+/// Divides the words up to `upper` by `DIVISOR`, and returns the remainder.
+///
+/// As the divisor is a constant, the compiler replaces the division by a multiplication, which
+/// takes a fraction of the time of a division by a divisor that is only known at runtime.
+#[inline(always)]
+fn div_words_by<const N: usize, const DIVISOR: u32>(data: &mut [u32; N], upper: usize) -> u32 {
     let mut remainder = 0u32;
-    let u = *upper;
-
-    for i in (0..=u).rev() {
-        let num = (data[i] as u64) + ((remainder as u64) << 32);
-        data[i] = (num / power as u64) as u32;
-        remainder = (num as u32).wrapping_sub(data[i].wrapping_mul(power));
+    for i in (0..=upper).rev() {
+        let num = u64::from(data[i]) | (u64::from(remainder) << 32);
+        data[i] = (num / u64::from(DIVISOR)) as u32;
+        remainder = (num % u64::from(DIVISOR)) as u32;
     }
+    remainder
+}
+
+/// Divides the words up to `upper` by `10^exponent`, and returns the remainder. `exponent` is at
+/// most 9.
+///
+/// The rescaling of products divides by powers of 10 many times, so each of them is a constant
+/// divisor of its own (see `div_words_by`).
+fn div_words_by_power_of_10<const N: usize>(data: &mut [u32; N], upper: usize, exponent: usize) -> u32 {
+    match exponent {
+        // dividing by 1 leaves the words as they are, with no remainder
+        0 => 0,
+        1 => div_words_by::<N, 10>(data, upper),
+        2 => div_words_by::<N, 100>(data, upper),
+        3 => div_words_by::<N, 1_000>(data, upper),
+        4 => div_words_by::<N, 10_000>(data, upper),
+        5 => div_words_by::<N, 100_000>(data, upper),
+        6 => div_words_by::<N, 1_000_000>(data, upper),
+        7 => div_words_by::<N, 10_000_000>(data, upper),
+        8 => div_words_by::<N, 100_000_000>(data, upper),
+        9 => div_words_by::<N, 1_000_000_000>(data, upper),
+        _ => unreachable!("exponents above 9 do not fit a u32 divisor"),
+    }
+}
+
+fn div_buf_by_power<const N: usize>(data: &mut [u32; N], upper: &mut usize, exponent: usize) {
+    let power = POWERS_10[exponent];
+    let u = *upper;
+    let remainder = div_words_by_power_of_10(data, u, exponent);
 
     if data[u] == 0 && u > 0 {
         *upper = u - 1;
@@ -500,7 +550,9 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
     }
 
     let mut rescale_target = if *upper > TARGET {
-        let bits = (*upper - TARGET) as i32 * 32 - (data[*upper].leading_zeros() as i32);
+        // One bit less than the bits above the target words, as in `Buf24::rescale`, so that the
+        // estimate is never more digits than have to be removed
+        let bits = (*upper - TARGET) as i32 * 32 - (data[*upper].leading_zeros() as i32) - 1;
         (((bits.max(0)) * 77) >> 8) + 1
     } else {
         0i32
@@ -520,18 +572,13 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
 
     let mut sticky = 0u32;
     let mut remainder = 0u32;
+    // half of the divisor of the last division
+    let mut half = 0u32;
 
     while rescale_target > 0 || *upper > TARGET {
         sticky |= remainder;
         let power_idx = rescale_target.clamp(1, MAX_I32_SCALE) as usize;
-        let power = POWERS_10[power_idx];
-
-        remainder = 0;
-        for i in (0..=*upper).rev() {
-            let num = (data[i] as u64) + ((remainder as u64) << 32);
-            data[i] = (num / power as u64) as u32;
-            remainder = (num as u32).wrapping_sub(data[i].wrapping_mul(power));
-        }
+        remainder = div_words_by_power_of_10(data, *upper, power_idx);
 
         while *upper > 0 && data[*upper] == 0 {
             *upper -= 1;
@@ -539,6 +586,7 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
 
         *scale -= power_idx as i32;
         rescale_target -= power_idx as i32;
+        half = POWERS_10[power_idx] >> 1;
 
         if *upper > TARGET && rescale_target <= 0 {
             if *scale <= 0 {
@@ -548,8 +596,9 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
         }
     }
 
-    let sticky_combined = sticky | remainder;
-    if sticky_combined > 0 && remainder > 0 && ((data[0] & 1) != 0 || remainder > 1) {
+    // Round half to even: up if the remainder of the last division is more than half its divisor,
+    // or exactly half and either the result is odd or an earlier division left a remainder
+    if remainder > half || (remainder == half && ((data[0] & 1) | sticky) != 0) {
         let mut carry = true;
         for word in data.iter_mut() {
             if carry {
@@ -580,6 +629,11 @@ fn rescale_buf<const N: usize, const TARGET: usize>(
                 *upper -= 1;
             }
             *scale -= 1;
+            // Round this division too. The value divided is a power of two, so `rem2` is 6, and the
+            // value before the round up was at most half a unit lower: more than half is left.
+            if rem2 > 5 {
+                add_one(data);
+            }
         }
     }
 
@@ -742,8 +796,29 @@ pub(crate) fn exp_wide(value: &Decimal) -> Option<Decimal> {
     Some(result)
 }
 
-// ln(10) = 2.302585092994045684017991454 (scale 27)
-const LN10: Decimal = Decimal::from_parts_raw(267849502, 33690064, 124823388, 1769472);
+// Scale of the wide sum in ln_wide: 55 decimal places keep |ln(x)| <= 67 for every Decimal within 192 bits.
+const LN_SUM_SCALE: u32 = 55;
+
+// ln(10) = 2.3025850929940456840179914546843642076011014886287729760 (scale 55)
+const LN10_WIDE: DecWide = DecWide {
+    data: [2321278048, 3264439495, 2839364617, 344571219, 2306652710, 15754926],
+    scale: LN_SUM_SCALE,
+    negative: false,
+};
+
+// ln(Decimal::E) = 1.0000000000000000000000000000174144938715158367538151213 (scale 55)
+const LN_DECIMAL_E_WIDE: DecWide = DecWide {
+    data: [61505325, 3251320787, 1921756551, 3003120218, 2825384195, 6842277],
+    scale: LN_SUM_SCALE,
+    negative: false,
+};
+
+// ln(Decimal::E_INVERSE) = -0.9999999999999999999999999998952397762933739670298624491 (scale 55)
+const LN_DECIMAL_E_INVERSE_WIDE: DecWide = DecWide {
+    data: [3600744939, 2776674583, 1855525504, 3003120218, 2825384195, 6842277],
+    scale: LN_SUM_SCALE,
+    negative: true,
+};
 
 /// Compute ln(x) using 192-bit intermediate precision.
 ///
@@ -772,71 +847,75 @@ pub(crate) fn ln_wide(value: &Decimal) -> Option<Decimal> {
         k += 1;
     }
 
-    // Special case: x == 1 means value was an exact power of 10
-    if x == Decimal::ONE {
-        let mut out = Decimal::new(k as i64, 0).checked_mul(LN10)?;
-        out.normalize_assign();
-        return Some(out);
-    }
-
-    // e-based reduction to get x into (e^-1, 1] (at most ~3 steps from [1, 10))
-    let mut count: i32 = 0;
-    while x >= Decimal::ONE {
-        x *= Decimal::E_INVERSE;
-        count += 1;
-    }
-    while x <= Decimal::E_INVERSE {
-        x *= Decimal::E;
-        count -= 1;
-    }
-
-    // x is in (e^-1, 1], compute z = (x-1)/(x+1) in wide precision
-    let x_wide = DecWide::from_decimal(&x);
-    let one_wide = DecWide::one();
-    let x_minus_1 = x_wide.checked_sub_impl(&one_wide, false)?;
-    if x_minus_1.is_zero() {
-        return Some(Decimal::new(count as i64, 0));
-    }
-    let x_plus_1 = x_wide.checked_add(&one_wide)?;
-
-    // z = (x-1)/(x+1): compute via wide division (multiply by reciprocal approximation)
-    // Since we don't have wide division, convert to Decimal for this one division
-    let x_m1_dec = x_minus_1.to_decimal()?;
-    let x_p1_dec = x_plus_1.to_decimal()?;
-    let z_dec = x_m1_dec.checked_div(x_p1_dec)?;
-
-    let z = DecWide::from_decimal(&z_dec);
-    let z2 = z.checked_mul(&z)?;
-
-    // atanh(z) = z + z³/3 + z⁵/5 + z⁷/7 + ...
-    let mut result = z.clone();
-    let mut term = z;
-
-    for n in 1..100u32 {
-        let denom = 2 * n + 1;
-        term = term.checked_mul(&z2)?;
-        let contribution = term.checked_div_u32(denom)?;
-        result = result.checked_add(&contribution)?;
-
-        if contribution.magnitude_le_28() {
-            break;
+    // e-based reduction to get x into (e^-1, 1] (at most ~3 steps from [1, 10)). The 28-digit
+    // Decimal::E_INVERSE and Decimal::E are not exactly 1/e and e, so the steps are counted
+    // separately and their exact logarithms are used in the sum below.
+    let mut e_inverse_steps: i64 = 0;
+    let mut e_steps: i64 = 0;
+    if x != Decimal::ONE {
+        while x >= Decimal::ONE {
+            x *= Decimal::E_INVERSE;
+            e_inverse_steps += 1;
+        }
+        while x <= Decimal::E_INVERSE {
+            x *= Decimal::E;
+            e_steps += 1;
         }
     }
 
-    // ln(x) = 2 * atanh(z)
-    let two = DecWide::from_decimal(&Decimal::TWO);
-    let ln_x = two.checked_mul(&result)?;
+    // ln(x) for x in (e^-1, 1]
+    let mut ln_x = DecWide::from_decimal(&Decimal::ZERO);
+    let x_wide = DecWide::from_decimal(&x);
+    let one_wide = DecWide::one();
+    let x_minus_1 = x_wide.checked_sub_impl(&one_wide, false)?;
+    if !x_minus_1.is_zero() {
+        let x_plus_1 = x_wide.checked_add(&one_wide)?;
 
-    // ln(value) = k*ln(10) + count + ln(x)
-    let ln_fractional = ln_x.to_decimal()?;
-    let k_ln10 = if k != 0 {
-        Decimal::new(k as i64, 0).checked_mul(LN10)?
-    } else {
-        Decimal::ZERO
-    };
-    let mut out = k_ln10
-        .checked_add(Decimal::new(count as i64, 0))?
-        .checked_add(ln_fractional)?;
+        // z = (x-1)/(x+1): compute via wide division (multiply by reciprocal approximation)
+        // Since we don't have wide division, convert to Decimal for this one division
+        let x_m1_dec = x_minus_1.to_decimal()?;
+        let x_p1_dec = x_plus_1.to_decimal()?;
+        let z_dec = x_m1_dec.checked_div(x_p1_dec)?;
+
+        let z = DecWide::from_decimal(&z_dec);
+        let z2 = z.checked_mul(&z)?;
+
+        // atanh(z) = z + z³/3 + z⁵/5 + z⁷/7 + ...
+        let mut result = z.clone();
+        let mut term = z;
+
+        for n in 1..100u32 {
+            let denom = 2 * n + 1;
+            term = term.checked_mul(&z2)?;
+            let contribution = term.checked_div_u32(denom)?;
+            result = result.checked_add(&contribution)?;
+
+            if contribution.magnitude_le_28() {
+                break;
+            }
+        }
+
+        // ln(x) = 2 * atanh(z)
+        let two = DecWide::from_decimal(&Decimal::TWO);
+        ln_x = two.checked_mul(&result)?;
+        ln_x.reduce_scale_to(LN_SUM_SCALE);
+    }
+
+    // ln(value) = k*ln(10) - e_inverse_steps*ln(E_INVERSE) - e_steps*ln(E) + ln(x), summed in wide
+    // precision with at most LN_SUM_SCALE decimal places, so aligning the scales can't overflow, and
+    // rounded to a Decimal once.
+    let mut sum = ln_x;
+    for (multiplier, wide_ln) in [
+        (k as i64, &LN10_WIDE),
+        (-e_inverse_steps, &LN_DECIMAL_E_INVERSE_WIDE),
+        (-e_steps, &LN_DECIMAL_E_WIDE),
+    ] {
+        if multiplier != 0 {
+            let multiple = DecWide::from_decimal(&Decimal::new(multiplier, 0)).checked_mul(wide_ln)?;
+            sum = sum.checked_add(&multiple)?;
+        }
+    }
+    let mut out = sum.to_decimal()?;
     out.normalize_assign();
     Some(out)
 }
@@ -925,4 +1004,389 @@ pub(crate) fn cos_wide(value: &Decimal) -> Option<Decimal> {
     let mut out = result.to_decimal()?;
     out.normalize_assign();
     Some(out)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// The product as `checked_mul` computed it before, with 32 bit limbs, to check `mul_192`
+    /// against.
+    fn mul_192_reference(a: &[u32; 6], b: &[u32; 6]) -> [u32; 12] {
+        let mut product = [0u32; 12];
+        let a_upper = upper_word_6(a);
+        let b_upper = upper_word_6(b);
+        for (i, &a_word) in a.iter().enumerate().take(a_upper + 1) {
+            if a_word == 0 {
+                continue;
+            }
+            let mut carry: u64 = 0;
+            for (j, &b_word) in b.iter().enumerate().take(b_upper + 1) {
+                let pos = i + j;
+                carry += (a_word as u64) * (b_word as u64) + (product[pos] as u64);
+                product[pos] = carry as u32;
+                carry >>= 32;
+            }
+            let mut pos = i + b_upper + 1;
+            while carry > 0 && pos < 12 {
+                carry += product[pos] as u64;
+                product[pos] = carry as u32;
+                carry >>= 32;
+                pos += 1;
+            }
+        }
+        product
+    }
+
+    /// Words at the edges: zero and all ones in each limb and half limb, so that every carry is
+    /// taken and leading zero limbs are skipped.
+    fn edge_words() -> impl Iterator<Item = [u32; 6]> {
+        let max = u32::MAX;
+        let mut values = alloc::vec![
+            [0; 6],
+            [1, 0, 0, 0, 0, 0],
+            [max; 6],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, max]
+        ];
+        for i in 0..6 {
+            let mut single = [0; 6];
+            single[i] = max;
+            values.push(single);
+            let mut up_to = [0; 6];
+            up_to[..=i].fill(max);
+            values.push(up_to);
+            let mut low_zero = [max; 6];
+            low_zero[..=i].fill(0);
+            values.push(low_zero);
+        }
+        values.into_iter()
+    }
+
+    #[test]
+    fn mul_192_is_the_reference_at_the_edges() {
+        for a in edge_words() {
+            for b in edge_words() {
+                assert_eq!(mul_192_reference(&a, &b), mul_192(&a, &b), "{a:?} * {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mul_192_is_the_reference_for_random_words() {
+        // xorshift, seeded so that a failure can be reproduced
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut words = move || {
+            // as many words as the random length, so that each number of leading zeros is taken
+            let len = (next() % 7) as usize;
+            let mut words = [0u32; 6];
+            for word in words.iter_mut().take(len) {
+                *word = next() as u32;
+            }
+            words
+        };
+        for _ in 0..200_000 {
+            let (a, b) = (words(), words());
+            assert_eq!(mul_192_reference(&a, &b), mul_192(&a, &b), "{a:?} * {b:?}");
+        }
+    }
+
+    #[test]
+    fn mul_192_is_the_product_of_u64() {
+        for (a, b) in [
+            (0u64, 0u64),
+            (1, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (0x1234_5678_9ABC_DEF0, 0xFEDC_BA98),
+        ] {
+            let product = u128::from(a) * u128::from(b);
+            let words = |value: u64| [value as u32, (value >> 32) as u32, 0, 0, 0, 0];
+            let expected = [
+                product as u32,
+                (product >> 32) as u32,
+                (product >> 64) as u32,
+                (product >> 96) as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            assert_eq!(expected, mul_192(&words(a), &words(b)), "{a} * {b}");
+        }
+    }
+
+    /// The words divided by `10^exponent` with a divisor which is only known at runtime, as the
+    /// division was done before, to check `div_words_by_power_of_10` against.
+    fn div_words_reference<const N: usize>(data: &mut [u32; N], upper: usize, exponent: usize) -> u32 {
+        let power = POWERS_10[exponent];
+        let mut remainder = 0u32;
+        for i in (0..=upper).rev() {
+            let num = (data[i] as u64) + ((remainder as u64) << 32);
+            data[i] = (num / power as u64) as u32;
+            remainder = (num as u32).wrapping_sub(data[i].wrapping_mul(power));
+        }
+        remainder
+    }
+
+    fn assert_same_as_reference<const N: usize>(words: [u32; N], upper: usize) {
+        for exponent in 0..=9 {
+            let (mut expected, mut actual) = (words, words);
+            let expected_remainder = div_words_reference(&mut expected, upper, exponent);
+            let actual_remainder = div_words_by_power_of_10(&mut actual, upper, exponent);
+            assert_eq!(
+                (expected, expected_remainder),
+                (actual, actual_remainder),
+                "{words:?} up to {upper} / 10^{exponent}"
+            );
+        }
+    }
+
+    #[test]
+    fn division_by_powers_of_10_is_the_reference_at_the_edges() {
+        let max = u32::MAX;
+        for word in [0, 1, 9, 10, 999_999_999, 1_000_000_000, 1_000_000_001, max - 1, max] {
+            for upper in 0..12 {
+                let mut words = [0u32; 12];
+                words[..=upper].fill(word);
+                assert_same_as_reference(words, upper);
+                // only the top word set, or only the lowest
+                let mut top = [0u32; 12];
+                top[upper] = word;
+                assert_same_as_reference(top, upper);
+                let mut low = [0u32; 12];
+                low[0] = word;
+                assert_same_as_reference(low, upper);
+            }
+            assert_same_as_reference([word; 6], 5);
+        }
+    }
+
+    #[test]
+    fn division_by_powers_of_10_is_the_reference_for_random_words() {
+        // xorshift, seeded so that a failure can be reproduced
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let mut words = [0u32; 12];
+            for word in words.iter_mut() {
+                *word = next() as u32;
+            }
+            let upper = (next() % 12) as usize;
+            assert_same_as_reference(words, upper);
+            let mut short = [0u32; 6];
+            short.copy_from_slice(&words[..6]);
+            assert_same_as_reference(short, upper.min(5));
+        }
+    }
+
+    /// `words / 10^digits`, rounded half to even, computed one digit at a time: a check of
+    /// `rescale_buf` which does not share its steps or its rounding.
+    fn rounded_quotient<const N: usize>(mut words: [u32; N], digits: i32) -> [u32; N] {
+        let mut highest_dropped = 0;
+        let mut lower_dropped = false;
+        for _ in 0..digits {
+            lower_dropped |= highest_dropped != 0;
+            let mut remainder = 0u64;
+            for word in words.iter_mut().rev() {
+                let num = (remainder << 32) | u64::from(*word);
+                *word = (num / 10) as u32;
+                remainder = num % 10;
+            }
+            highest_dropped = remainder;
+        }
+        let odd = words[0] & 1 != 0;
+        if highest_dropped > 5 || (highest_dropped == 5 && (lower_dropped || odd)) {
+            add_one(&mut words);
+        }
+        words
+    }
+
+    /// Checks that, if `rescale_buf` succeeds, the result is the input rounded half to even at
+    /// the scale it chose. Returns the number of digits it removed, if it succeeded.
+    fn assert_rescale_rounds_half_to_even<const N: usize, const TARGET: usize>(
+        words: [u32; N],
+        scale: i32,
+    ) -> Option<i32> {
+        let mut data = words;
+        let mut upper = words.iter().rposition(|it| *it != 0).unwrap_or(0);
+        let mut new_scale = scale;
+        rescale_buf::<N, TARGET>(&mut data, &mut upper, &mut new_scale)?;
+        assert_eq!(
+            rounded_quotient(words, scale - new_scale),
+            data,
+            "{words:?} at scale {scale}, to scale {new_scale}"
+        );
+        Some(scale - new_scale)
+    }
+
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    fn words<const N: usize>(value: u128) -> [u32; N] {
+        let mut words = [0u32; N];
+        for (i, word) in words.iter_mut().enumerate().take(4) {
+            *word = (value >> (32 * i)) as u32;
+        }
+        words
+    }
+
+    /// `quotient * 10^digits + dropped`, where `quotient` is `ones` words of all ones
+    fn ones_then_digits<const N: usize>(ones: usize, digits: u32, dropped: u128) -> [u32; N] {
+        let mut value = [0u32; N];
+        value[..ones].fill(u32::MAX);
+        for _ in 0..digits {
+            let mut carry = 0u64;
+            for word in value.iter_mut() {
+                carry += u64::from(*word) * 10;
+                *word = carry as u32;
+                carry >>= 32;
+            }
+        }
+        let mut carry = 0u128;
+        for (i, word) in value.iter_mut().enumerate() {
+            carry += u128::from(*word) + if i < 4 { (dropped >> (32 * i)) & 0xFFFF_FFFF } else { 0 };
+            *word = carry as u32;
+            carry >>= 32;
+        }
+        value
+    }
+
+    #[test]
+    fn to_decimal_rounds_half_to_even() {
+        // nine more digits than fit, at scale 37: to_decimal removes them to get to scale 28
+        let odd: u128 = 12_345_678_901_234_567_890_123_456_789;
+        let even = odd - 1;
+        for (kept, dropped, expected) in [
+            (odd, 0, "1.2345678901234567890123456789"),
+            (odd, 1, "1.2345678901234567890123456789"),
+            (odd, 2, "1.2345678901234567890123456789"),
+            (odd, 499_999_999, "1.2345678901234567890123456789"),
+            (odd, 500_000_000, "1.2345678901234567890123456790"),
+            (odd, 999_999_999, "1.2345678901234567890123456790"),
+            (even, 1, "1.2345678901234567890123456788"),
+            (even, 2, "1.2345678901234567890123456788"),
+            (even, 500_000_000, "1.2345678901234567890123456788"),
+            (even, 500_000_001, "1.2345678901234567890123456789"),
+        ] {
+            let value = DecWide {
+                data: words(kept * 1_000_000_000 + dropped),
+                scale: 37,
+                negative: false,
+            };
+            let mut text = alloc::string::String::new();
+            core::fmt::Write::write_fmt(&mut text, format_args!("{}", value.to_decimal().unwrap())).unwrap();
+            assert_eq!(expected, text, "{kept} with {dropped} dropped");
+        }
+    }
+
+    #[test]
+    fn half_with_digits_dropped_before_rounds_up() {
+        // 18 digits to remove in two steps: the last leaves exactly half, the first leaves a 1
+        let even: u128 = 12_345_678_901_234_567_890_123_456_788;
+        let dropped = [1u32, 500_000_000];
+        // even * 10^18 + 500_000_000 * 10^9 + 1, as words
+        let mut value = words::<6>(even);
+        for &part in dropped.iter().rev() {
+            let mut carry = u64::from(part);
+            for word in value.iter_mut() {
+                carry += u64::from(*word) * 1_000_000_000;
+                *word = carry as u32;
+                carry >>= 32;
+            }
+        }
+        let decimal = DecWide {
+            data: value,
+            scale: 46,
+            negative: false,
+        }
+        .to_decimal()
+        .unwrap();
+        assert_eq!(Decimal::from_i128_with_scale((even + 1) as i128, 28), decimal);
+    }
+
+    #[test]
+    fn to_decimal_rounds_again_after_rounding_up_past_96_bits() {
+        // 2^96 - 1 + 0.56: rounding up carries past 96 bits, and the division by 10 which follows
+        // leaves ...033.6, which rounds to ...034
+        let value = DecWide {
+            data: words(792_281_625_142_643_375_935_439_503_356),
+            scale: 2,
+            negative: false,
+        };
+        assert_eq!(
+            Decimal::from_i128_with_scale(7_922_816_251_426_433_759_354_395_034, 0),
+            value.to_decimal().unwrap()
+        );
+    }
+
+    #[test]
+    fn rounding_up_past_the_target_rounds_again() {
+        // A quotient of all ones which is rounded up carries into the next word, and is divided by
+        // 10 once more: that is rounded too, not truncated. Each number of digits below the
+        // quotient reaches this at some scale, for both buffer sizes.
+        for digits in 1..=37u32 {
+            for dropped in [10u128.pow(digits) / 2 + 1, 10u128.pow(digits) - 1] {
+                // the rescale of a product: 192 bits
+                let value = ones_then_digits::<12>(6, digits, dropped);
+                let carried = (digits as i32..=digits as i32 + 57)
+                    .filter(|&scale| {
+                        assert_rescale_rounds_half_to_even::<12, 5>(value, scale) == Some(digits as i32 + 1)
+                    })
+                    .count();
+                assert!(carried > 0, "{digits} digits below 192 bits");
+                // to_decimal: 96 bits
+                if digits <= 28 {
+                    let value = ones_then_digits::<6>(3, digits, dropped);
+                    let carried = (digits as i32..=digits as i32 + 28)
+                        .filter(|&scale| {
+                            assert_rescale_rounds_half_to_even::<6, 2>(value, scale) == Some(digits as i32 + 1)
+                        })
+                        .count();
+                    assert!(carried > 0, "{digits} digits below 96 bits");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rescale_rounds_half_to_even_for_random_values() {
+        let mut next = xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut succeeded = 0;
+        for _ in 0..50_000 {
+            let len = (next() % 13) as usize;
+            let mut wide = [0u32; 12];
+            for word in wide.iter_mut().take(len) {
+                *word = next() as u32;
+            }
+            succeeded +=
+                usize::from(assert_rescale_rounds_half_to_even::<12, 5>(wide, (next() % 121) as i32).is_some());
+            let mut short = [0u32; 6];
+            short.copy_from_slice(&wide[..6]);
+            succeeded += usize::from(assert_rescale_rounds_half_to_even::<6, 2>(short, (next() % 61) as i32).is_some());
+        }
+        // most inputs have a scale which allows the rescale
+        assert!(succeeded > 50_000, "{succeeded}");
+    }
 }
