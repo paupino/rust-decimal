@@ -1089,7 +1089,7 @@ impl Decimal {
                 | ((bytes[1] as u32) << 8)
                 | ((bytes[2] as u32) << 16)
                 | ((bytes[3] as u32) << 24))
-                & 0x801F_0000,
+                & (SIGN_MASK | SCALE_MASK),
             lo: (bytes[4] as u32) | ((bytes[5] as u32) << 8) | ((bytes[6] as u32) << 16) | ((bytes[7] as u32) << 24),
             mid: (bytes[8] as u32) | ((bytes[9] as u32) << 8) | ((bytes[10] as u32) << 16) | ((bytes[11] as u32) << 24),
             hi: (bytes[12] as u32)
@@ -1097,16 +1097,15 @@ impl Decimal {
                 | ((bytes[14] as u32) << 16)
                 | ((bytes[15] as u32) << 24),
         };
-        // Scale must be bound to maximum precision. Only three values can be greater than this
+        // Scale must be bound to maximum precision, so drop the digits beyond it one at a time. The last one
+        // dropped decides the rounding.
         if raw.scale() > Self::MAX_SCALE {
             let mut bits = raw.mantissa_array3();
-            let (remainder, midpoint) = match raw.scale() {
-                29 => (ops::array::div_by_power::<1>(&mut bits), 5),
-                30 => (ops::array::div_by_power::<2>(&mut bits), 50),
-                31 => (ops::array::div_by_power::<3>(&mut bits), 500),
-                _ => (0, 5),
-            };
-            if remainder >= midpoint {
+            let mut digit = 0;
+            for _ in Self::MAX_SCALE..raw.scale() {
+                digit = ops::array::div_by_power::<1>(&mut bits);
+            }
+            if digit >= 5 {
                 ops::array::add_one_internal(&mut bits);
             }
             raw.lo = bits[0];
