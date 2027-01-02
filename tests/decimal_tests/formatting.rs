@@ -11,6 +11,33 @@ fn it_formats() {
     assert_eq!(format!("{a:010.2}"), "0000233.32");
     assert_eq!(format!("{a:0<10.2}"), "233.320000");
 }
+
+#[test]
+fn it_formats_with_precision_rounds_instead_of_truncates() {
+    // A precision below the scale must round like float formatting, not truncate.
+    let tests = [
+        ("2.999", "3.00"), // 9s carry into the integer part
+        ("1.119", "1.12"),
+        ("0.996", "1.00"),
+        ("9.9999", "10.00"),
+        ("-1.119", "-1.12"),
+        ("-0.001", "0.00"), // rounding to zero drops the negative sign
+        ("233.329", "233.33"),
+        ("0.125", "0.12"), // exact tie rounds to even, like f64
+        ("0.135", "0.14"), // exact tie rounds to even, like f64
+    ];
+    for (value, expected) in &tests {
+        let a = Decimal::from_str(value).unwrap();
+        assert_eq!(&format!("{a:.2}"), *expected, "format!(\"{{:.2}}\", {a})");
+    }
+    // Zero precision.
+    assert_eq!(format!("{:.0}", Decimal::from_str("3.5").unwrap()), "4");
+    assert_eq!(format!("{:.0}", Decimal::from_str("2.5").unwrap()), "2");
+    // Precision at or above the scale still pads with zeros.
+    let a = Decimal::from_str("233.32").unwrap();
+    assert_eq!(format!("{a:.4}"), "233.3200");
+}
+
 #[test]
 fn it_formats_neg() {
     let a = Decimal::from_str("-233.323223").unwrap();
@@ -46,7 +73,7 @@ fn it_formats_small_neg() {
     let a = Decimal::from_str("-0.2223").unwrap();
     assert_eq!(format!("{a}"), "-0.2223");
     assert_eq!(format!("{a:.9}"), "-0.222300000");
-    assert_eq!(format!("{a:.0}"), "-0");
+    assert_eq!(format!("{a:.0}"), "0"); // rounded to zero, so the sign is dropped
     assert_eq!(format!("{a:.2}"), "-0.22");
     assert_eq!(format!("{a:010.2}"), "-000000.22");
     assert_eq!(format!("{a:0<10.2}"), "-0.2200000");
@@ -107,9 +134,9 @@ fn it_formats_96_bit_mantissas_with_precision() {
     // 1844674407.3709551616
     let a = Decimal::from_parts(0, 0, 1, false, 10);
     assert_eq!(format!("{a:.0}"), "1844674407");
-    assert_eq!(format!("{a:.3}"), "1844674407.370");
+    assert_eq!(format!("{a:.3}"), "1844674407.371");
     assert_eq!(format!("{a:.12}"), "1844674407.370955161600");
-    assert_eq!(format!("{a:>25.3}"), "           1844674407.370");
+    assert_eq!(format!("{a:>25.3}"), "           1844674407.371");
 }
 
 #[test]
@@ -199,6 +226,11 @@ fn it_formats_lower_exp() {
         ("42.123", "4.2123e1"),
         ("-42.123", "-4.2123e1"),
         ("100", "1e2"),
+        ("1.000", "1e0"),
+        ("1.200", "1.2e0"),
+        ("0.00100", "1e-3"),
+        ("0.00120", "1.2e-3"),
+        ("1200", "1.2e3"),
     ];
     for (value, expected) in &tests {
         let a = Decimal::from_str(value).unwrap();
@@ -250,8 +282,8 @@ fn it_formats_scientific_precision() {
                 "1e-5",
                 "1.2e-5",
                 "1.23e-5",
-                "1.234e-5",
-                "1.2345e-5",
+                "1.235e-5",
+                "1.2346e-5",
                 "1.23456e-5",
                 "1.234560e-5",
                 "1.2345600e-5",
@@ -265,8 +297,8 @@ fn it_formats_scientific_precision() {
                 "1e5",
                 "1.2e5",
                 "1.23e5",
-                "1.234e5",
-                "1.2345e5",
+                "1.235e5",
+                "1.2346e5",
                 "1.23456e5",
                 "1.234560e5",
                 "1.2345600e5",
@@ -295,8 +327,8 @@ fn it_formats_scientific_precision() {
                 "-1e-5",
                 "-1.2e-5",
                 "-1.23e-5",
-                "-1.234e-5",
-                "-1.2345e-5",
+                "-1.235e-5",
+                "-1.2346e-5",
                 "-1.23456e-5",
                 "-1.234560e-5",
                 "-1.2345600e-5",
@@ -322,5 +354,36 @@ fn it_formats_scientific_precision() {
         for (i, precision) in expected_precision.iter().enumerate() {
             assert_eq!(&format!("{:.prec$e}", Decimal::new(num, scale), prec = i), precision);
         }
+    }
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn it_rounds_scientific_precision() {
+    let tests = [
+        ("1.999", "{:.2e}", "2.00e0"),
+        ("9.999", "{:.2e}", "1.00e1"),
+        ("-9.999", "{:.1e}", "-1.0e1"),
+        ("0.0009999", "{:.2e}", "1.00e-3"),
+        ("99999", "{:.0e}", "1e5"),
+        ("1.235", "{:.2e}", "1.24e0"),
+        ("1.225", "{:.2e}", "1.22e0"),
+        ("1.5", "{:.0e}", "2e0"),
+        ("2.5", "{:.0e}", "2e0"),
+        ("79228162514264337593543950335", "{:.2e}", "7.92e28"),
+        ("79228162514264337593543950335", "{:.0E}", "8E28"),
+        ("1.999", "{:+09.1e}", "+0002.0e0"),
+    ];
+    for &(value, fmt, expected) in &tests {
+        let d = Decimal::from_str(value).unwrap();
+        let actual = match fmt {
+            "{:.0e}" => format!("{d:.0e}"),
+            "{:.1e}" => format!("{d:.1e}"),
+            "{:.2e}" => format!("{d:.2e}"),
+            "{:.0E}" => format!("{d:.0E}"),
+            "{:+09.1e}" => format!("{d:+09.1e}"),
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, expected, "format!(\"{fmt}\", {value})");
     }
 }
