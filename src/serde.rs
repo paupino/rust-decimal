@@ -302,6 +302,11 @@ impl<'de> serde::Deserialize<'de> for Decimal {
     where
         D: serde::de::Deserializer<'de>,
     {
+        // Going via f64 would lose digits, so only do so for binary formats, which need a type hint.
+        #[cfg(feature = "serde-arbitrary-precision")]
+        if deserializer.is_human_readable() {
+            return deserializer.deserialize_any(DecimalVisitor);
+        }
         deserializer.deserialize_f64(DecimalVisitor)
     }
 }
@@ -591,6 +596,13 @@ impl serde::Serialize for Decimal {
     where
         S: serde::Serializer,
     {
+        // `serde_json::Number` is written as text outside of JSON, but with `serde-str` binary
+        // formats read an f64 back.
+        #[cfg(feature = "serde-str")]
+        if !serializer.is_human_readable() {
+            use num_traits::ToPrimitive;
+            return serializer.serialize_f64(self.to_f64().unwrap());
+        }
         serde_json::Number::from_str(&self.to_string())
             .map_err(serde::ser::Error::custom)?
             .serialize(serializer)
