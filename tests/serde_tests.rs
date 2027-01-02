@@ -60,6 +60,21 @@ fn deserialize_f64_scientific_notation_from_value() {
 }
 
 #[test]
+fn deserialize_f64_smaller_than_max_scale_rounds() {
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error;
+
+    let data = [
+        (5e-29, "0.0000000000000000000000000001"),
+        (1e-29, "0.0000000000000000000000000000"),
+    ];
+    for &(value, expected) in data.iter() {
+        let d = <Decimal as Deserialize>::deserialize(IntoDeserializer::<Error>::into_deserializer(value)).unwrap();
+        assert_eq!(d.to_string(), expected);
+    }
+}
+
+#[test]
 #[should_panic]
 fn deserialize_invalid_decimal() {
     let serialized = "{\"amount\":\"foo\"}";
@@ -133,6 +148,21 @@ fn serialize_whole_number_decimal() {
 
         assert_eq!(expected, deserialized.amount.to_string());
     }
+}
+
+#[test]
+#[cfg(all(
+    feature = "serde-str",
+    feature = "serde-float",
+    feature = "serde-arbitrary-precision"
+))]
+fn global_precision_with_serde_str_preserves_whole_number_scale() {
+    let original = Decimal::new(10, 1);
+    let json = serde_json::to_string(&original).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let decoded: Decimal = serde_json::from_value(value).unwrap();
+
+    assert_eq!(decoded.to_string(), "1.0");
 }
 
 #[test]
@@ -237,6 +267,27 @@ fn with_arbitrary_precision_from_string() {
 
     let value: ArbitraryExample = serde_json::from_str(r#"{"value":"1.1234127836128763"}"#).unwrap();
     assert_eq!(value.value.to_string(), "1.1234127836128763");
+}
+
+#[test]
+#[cfg(all(
+    feature = "serde-with-arbitrary-precision",
+    not(feature = "serde-arbitrary-precision"),
+    not(feature = "serde-float"),
+    not(feature = "serde-str")
+))]
+fn serialize_only_helper_preserves_zero_scale_from_value() {
+    #[derive(Serialize, Deserialize)]
+    struct Example {
+        #[serde(serialize_with = "rust_decimal::serde::arbitrary_precision::serialize")]
+        zero: Decimal,
+    }
+
+    let input = r#"{"zero":0.0}"#;
+    let value: serde_json::Value = serde_json::from_str(input).unwrap();
+    let decoded: Example = serde_json::from_value(value).unwrap();
+
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), input);
 }
 
 #[test]
