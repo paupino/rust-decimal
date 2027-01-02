@@ -35,7 +35,7 @@ struct Buf48 {
 
 impl DecWide {
     #[inline]
-    const fn is_zero(&self) -> bool {
+    pub const fn is_zero(&self) -> bool {
         let mut i = 0;
         while i < 6 {
             if self.data[i] != 0 {

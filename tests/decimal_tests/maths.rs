@@ -185,7 +185,7 @@ fn test_sqrt() {
         ("4", "2"),
         ("3.222", "1.7949930361981909371487724124"),
         ("199.45", "14.122676800097069416754994263"),
-        ("342.4", "18.504053609952604112132102540"),
+        ("342.4", "18.504053609952604112132102541"),
         ("2", "1.414213562373095048801688724209698078569671875376948073176"),
         ("0.0000000000000000000000000001", "0.0000000000000100000000000000"),
     ];
@@ -213,6 +213,28 @@ fn test_sqrt_closest_representable_root() {
         let a = Decimal::from_str(case.0).unwrap();
         let expected = Decimal::from_str(case.1).unwrap();
         assert_eq!(expected, a.sqrt().unwrap(), "sqrt({})", case.0);
+    }
+}
+
+#[test]
+fn test_sqrt_uses_all_available_digits() {
+    // The iteration stops at a scale that leaves room for one more digit.
+    let test_cases = &[
+        ("23", "4.7958315233127195415974380642"),
+        ("19", "4.3588989435406735522369819839"),
+        ("21", "4.5825756949558400065880471937"),
+    ];
+    for case in test_cases {
+        let a = Decimal::from_str(case.0).unwrap();
+        assert_eq!(case.1, a.sqrt().unwrap().to_string(), "sqrt({})", case.0);
+    }
+}
+
+#[test]
+fn test_sqrt_exact_root_keeps_its_scale() {
+    for (n, expected) in [("4", "2"), ("4.00", "2.00")] {
+        let a = Decimal::from_str(n).unwrap();
+        assert_eq!(expected, a.sqrt().unwrap().to_string(), "sqrt({})", n);
     }
 }
 

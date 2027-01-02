@@ -396,17 +396,16 @@ impl MathematicalOps for Decimal {
                 // Rounding in the division above can let the iteration settle on a fixed
                 // point one unit in the last place away from the closest representable
                 // root, so compare the estimate against its immediate neighbors.
-                return Some(closest_root(next, self));
+                return Some(closest_root_with_all_digits(next, self));
             }
             if let Some(last) = previous {
                 // Match value and scale: rounding depends on the estimate's representation.
                 if next == last && next.scale() == last.scale() {
                     let (low, high) = if next < result { (next, result) } else { (result, next) };
-                    return Some(
-                        closest_candidate([&low, &high].into_iter(), self)
-                            .copied()
-                            .unwrap_or(low),
-                    );
+                    let closest = closest_candidate([&low, &high].into_iter(), self)
+                        .copied()
+                        .unwrap_or(low);
+                    return Some(closest_root_with_all_digits(closest, self));
                 }
             }
             previous = Some(result);
@@ -751,6 +750,25 @@ fn closest_root(mut estimate: Decimal, n: &Decimal) -> Decimal {
             _ => return estimate,
         }
     }
+}
+
+/// Returns the root of `n` correctly rounded at the largest scale that fits, or unchanged if it
+/// is exact. The iteration can stop at a scale that leaves room for more digits.
+fn closest_root_with_all_digits(estimate: Decimal, n: &Decimal) -> Decimal {
+    let mut root = closest_root(estimate, n);
+    while root.scale() < Decimal::MAX_SCALE {
+        match sqrt_residual(&root, n) {
+            Some(residual) if !residual.is_zero() => {}
+            _ => break,
+        }
+        let mut finer = root;
+        finer.rescale(root.scale() + 1);
+        if finer.scale() == root.scale() {
+            break;
+        }
+        root = closest_root(finer, n);
+    }
+    root
 }
 
 #[cfg(test)]
